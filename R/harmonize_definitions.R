@@ -8,7 +8,7 @@
 #' to how items are written (what people typically think, feel and do).
 #'
 #' @return A character string, the template used by [harmonize_definitions()]
-#'   and, optionally, by [empirical_relabeling()].
+#'   and, optionally, by [label_clusters()] and [scale_clusters()].
 #'
 #' @references
 #' Podsakoff, P. M., MacKenzie, S. B., & Podsakoff, N. P. (2016).

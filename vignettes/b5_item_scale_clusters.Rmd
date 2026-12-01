@@ -1,0 +1,438 @@
+---
+title: "From items to a map of constructs: item clusters, scale clusters and item-level fallacies"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+vignette: >
+  %\VignetteIndexEntry{From items to a map of constructs: item clusters, scale clusters and item-level fallacies}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+<!-- This vignette is precompiled: edit b5_item_scale_clusters.Rmd.orig and run
+     vignettes/precompile.R. It needs an OpenAI API key (embeddings and LLM),
+     so it is not run when the package is built. -->
+
+
+
+## Idea
+
+Build a map of constructs from the items up, and choose its number of clusters by counting jingle and jangle fallacies over **item pairs**.
+
+**Phase A: item clusters.** (1) Embed the items. (2) Compute item-item cosine similarities. (3) Reduce the embeddings to a few dimensions and cluster the items (BERTopic style), for a range of numbers of clusters. (4) An LLM writes a short label and a definition for each cluster.
+
+**Phase B: scale clusters.** The item clusters of phase A are now the *scales*. (5) Scale embeddings are the mean of the item embeddings; definitions are embedded too. (6) The scales are clustered from few to many clusters, and the LLM labels and defines every cluster. (7) The new definitions are embedded. (8) For every solution, each item takes the cluster of its scale and the fallacies are counted over all item pairs: item-item similarity against the similarity of the clusters' definitions. (9) One solution is extracted, with its tables and figures.
+
+-   *Jingle*: two items with different content whose clusters have similar definitions (or the same cluster). Too few clusters produce jingles.
+-   *Jangle*: two items with similar content whose clusters have different definitions. Too many clusters produce jangles.
+
+The best map is the one with the fewest fallacies.
+
+## Libraries and data
+
+
+``` r
+library(tidyverse)
+library(embeddcv)
+```
+
+
+``` r
+# b5_items: BFI-2, Big Five Aspects, FacetMap and SENNA items (in the package)
+items <- b5_items %>%
+  mutate(item_id      = paste(test, coditem, sep = "_"),
+         author_scale = paste(test, domain, facet, sep = "_"))
+
+count(items, test)
+#>         test   n
+#> 1 b5_aspects 100
+#> 2       bfi2  60
+#> 3   facetmap 386
+#> 4      senna 162
+```
+
+## Phase A: item clusters
+
+### 1. Item embeddings
+
+
+``` r
+emb_model <- "openai"   # "mpnet" or "openai"
+
+embed <- function(text) {
+  switch(emb_model,
+    mpnet  = {
+      reticulate::py_require(c("sentence-transformers", "torch"))
+      get_embeddings(text, provider = "huggingface_local",
+                     model = "dwulff/mpnet-personality")
+    },
+    openai = get_embeddings(text, provider = "openai",
+                            model = "text-embedding-3-small"))
+}
+
+# cached in emb_cache/
+emb_file <- file.path("emb_cache", paste0("b5_items_", emb_model, ".rds"))
+if (!file.exists(emb_file)) saveRDS(embed(items$item_en_text), emb_file)
+item_emb <- as.matrix(readRDS(emb_file))
+rownames(item_emb) <- items$item_id
+
+```
+
+### 2. Item-item cosine similarities
+
+
+``` r
+item_cos <- cosine_matrix(item_emb)
+plot_similarity_distribution(item_cos, title = "Item-item similarities")
+```
+
+![plot of chunk item-cos](figures/b5_item_scale_clusters-item-cos-1.png)
+
+### 3. Reduce and cluster the items
+
+`item_clusters()` reduces the embeddings to `n_dims` dimensions with UMAP and clusters the items on them (Ward), once for each number of clusters in `k`. The result has one row per item and solution. (`method = "hdbscan"` uses density clustering instead and finds the number of clusters itself.)
+
+
+``` r
+item_sol <- item_clusters(item_emb, k = 20:80, n_dims = 5)
+item_sol
+#> # A tibble: 43,188 × 3
+#>    item_id          k cluster
+#>    <chr>        <int>   <int>
+#>  1 bfi2_bfi2_5     20       1
+#>  2 bfi2_bfi2_50    20       1
+#>  3 bfi2_bfi2_75    20       2
+#>  4 bfi2_bfi2_76    20       2
+#>  5 bfi2_bfi2_15    20       1
+#>  6 bfi2_bfi2_30    20       1
+#>  7 bfi2_bfi2_45    20       1
+#>  8 bfi2_bfi2_60    20       1
+#>  9 bfi2_bfi2_10    20       1
+#> 10 bfi2_bfi2_25    20       1
+#> # ℹ 43,178 more rows
+```
+
+Choose how fine the item clusters should be. They are the building blocks of phase B, so they should be small and homogeneous (here about 10 items each).
+
+
+``` r
+k_items <- 70   # as many as the FacetMap facets
+
+items <- items %>%
+  left_join(item_sol %>% filter(k == k_items) %>%
+              transmute(item_id, scale_id = paste0("T", cluster)),
+            by = "item_id")
+
+items %>% count(scale_id) %>% pull(n) %>% summary()
+#>    Min. 1st Qu.  Median    Mean 3rd Qu.    Max. 
+#>    3.00    7.00   10.00   10.11   12.75   22.00
+```
+
+### 4. Label and define each item cluster
+
+`label_clusters()` sends the items of each cluster to an LLM and asks for a short label and a definition. Choose the LLM with `provider` (`"openai"`, `"anthropic"`, `"google"`, `"deepseek"`) and `model`. Answers are cached in `cache_dir`.
+
+
+``` r
+llm_provider <- "openai"
+llm_model    <- "gpt-4.1-mini"
+llm_args     <- list(params = ellmer::params(temperature = 0))
+cache_dir    <- file.path("emb_cache", paste0("clusters_", emb_model, "_", llm_model))
+
+scales <- label_clusters(
+  items$item_en_text, items$scale_id, item_emb,
+  provider = llm_provider, model = llm_model, chat_args = llm_args,
+  cache_dir = cache_dir
+) %>%
+  rename(scale_id = cluster)
+
+scales
+#> # A tibble: 70 × 4
+#>    scale_id n_items label                            definition                           
+#>    <chr>      <int> <chr>                            <chr>                                
+#>  1 T1            12 Creativity and Artistic Interest Engagement with and appreciation for…
+#>  2 T10           22 Task Efficiency and Planning     Effective organization and execution…
+#>  3 T11           11 Task Completion                  Consistently carrying tasks through …
+#>  4 T12           10 Reliability and Loyalty          Consistently demonstrating dependabi…
+#>  5 T13           12 Extraverted Assertiveness        Displays leadership and dominance th…
+#>  6 T14           11 Leadership and Influence         Ability and willingness to guide, di…
+#>  7 T15           13 Depressive Mood                  Experiences characterized by persist…
+#>  8 T16            3 Energy Level                     A state characterized by high physic…
+#>  9 T17            7 Joyful Expressiveness            Experiencing and displaying high lev…
+#> 10 T18           17 Empathy and Openness             Experiencing concern and understandi…
+#> # ℹ 60 more rows
+```
+
+## Phase B: scale clusters
+
+### 5-8. Cluster the scales, label the clusters, count the fallacies
+
+`scale_clusters()` takes the items, their embeddings and the scales with their definitions, and for every `k`:
+
+-   clusters the scales on the cosine between scale embeddings (the mean of their item embeddings);
+-   asks the LLM for a label and a definition of each cluster (a cluster with one scale keeps that scale's label and definition);
+-   embeds the definitions;
+-   counts jingle and jangle fallacies over all item pairs.
+
+The ruler is the same for every `k`: the cutoffs are the 25th and 75th percentiles of the item-item similarities and of the similarities between the input definitions. The clustering is hierarchical, so a cluster that appears at several `k` is labeled only once.
+
+
+``` r
+sc <- scale_clusters(
+  items     = items %>% select(item_id, item_text = item_en_text, scale_id,
+                               test, domain, author_scale),
+  item_emb  = item_emb,
+  scales    = scales,
+  embed_fun = embed,
+  k         = 2:k_items,          # k = k_items is the input taxonomy itself
+  probs     = c(.25, .75),
+  provider  = llm_provider, model = llm_model, chat_args = llm_args,
+  cache_dir = cache_dir
+)
+
+sc$thresholds
+#>  scale_low  label_low scale_high label_high 
+#>  0.1618147  0.2636216  0.2791819  0.3935946
+```
+
+Fallacies across `k`. The dashed line is the input taxonomy (the 70 item clusters of phase A); the dotted line marks the solution with the fewest fallacies.
+
+
+``` r
+plot_fallacies_by_k(sc)
+```
+
+![plot of chunk fallacies-by-k](figures/b5_item_scale_clusters-fallacies-by-k-1.png)
+
+``` r
+
+sc$fallacies %>% slice_min(fallacy_sum, n = 5)
+#> # A tibble: 5 × 6
+#>       k n_pairs jingle jangle fallacy_sum per_1000
+#>   <int>   <int>  <int>  <int>       <int>    <dbl>
+#> 1    64  250278   9773   5406       15179     60.6
+#> 2    61  250278   9329   5910       15239     60.9
+#> 3    60  250278   9443   5806       15249     60.9
+#> 4    62  250278  10243   5278       15521     62.0
+#> 5    59  250278   9929   5673       15602     62.3
+```
+
+The summary of all solutions is in three tidy tables: `sc$fallacies` (one row per `k`), `sc$solutions` (`k`, `scale_id`, `cluster`) and `sc$clusters` (`k`, `cluster`, label, definition).
+
+
+``` r
+sc$clusters %>% filter(k == 5) %>% select(cluster, n_scales, n_items, label, definition)
+#> # A tibble: 5 × 5
+#>   cluster n_scales n_items label                                definition                
+#>     <int>    <int>   <int> <chr>                                <chr>                     
+#> 1       1       14     135 Openness and Positivity              Engagement with complex i…
+#> 2       2        8      96 Task Completion and Organization     Consistent dedication to …
+#> 3       3       22     225 Emotional Stability                  Capacity to maintain calm…
+#> 4       4        9      78 Social Assertiveness and Cooperation Engages actively and conf…
+#> 5       5       17     174 Empathy and Altruism                 Experiencing concern and …
+```
+
+### 9. Extract one solution
+
+`scale_cluster_solution()` returns the clusters and the items of one solution, with its figures. `by` names another grouping of the items to compare the clusters with, here the authors' original scales.
+
+Two solutions are shown. With very few clusters there are almost no jangles (broad clusters rarely separate similar items), so the count there is jingles only; the solution with the fewest fallacies is therefore a coarse one. The finer solution, with 48 clusters, is in the region where jingles and jangles trade off.
+
+
+``` r
+k_best <- sc$fallacies %>% filter(k < k_items) %>% slice_min(fallacy_sum, n = 1) %>% pull(k)
+k_fine <- 48
+
+best <- scale_cluster_solution(sc, k = k_best, by = "author_scale")
+fine <- scale_cluster_solution(sc, k = k_fine, by = "author_scale")
+
+bind_rows(best$fallacies, fine$fallacies, sc$fallacies %>% filter(k == k_items))
+#> # A tibble: 3 × 6
+#>       k n_pairs jingle jangle fallacy_sum per_1000
+#>   <int>   <int>  <int>  <int>       <int>    <dbl>
+#> 1    64  250278   9773   5406       15179     60.6
+#> 2    48  250278  11937   5150       17087     68.3
+#> 3    70  250278   9570   7615       17185     68.7
+```
+
+Each solution has the same outputs:
+
+-   `clusters`: label, definition, size and the item clusters it contains;
+-   `items`: every item with its item cluster and final cluster;
+-   `plot_circle`: the item clusters of phase A around the circle, each linked to its final cluster (as in Wulff & Mata, 2025, Fig. 4C). Node and label size grow with the number of item clusters merged; item clusters left on their own are grey;
+-   `plot_iclust`: ICLUST-style diagram of the merges below the solution (as in `psych::ICLUST`). Item clusters are boxes; merged clusters are ellipses with their label, semantic $\alpha$ ($k\bar{c}/(1+(k-1)\bar{c})$, with $\bar{c}$ the mean item-item cosine), $\beta$ (split-half between the two merged parts; a low $\beta$ flags a merge of heterogeneous content) and number of items. Arrows carry the cosine between each part and the merged cluster. All merges are in `sc$tree_nodes`;
+-   `plot_heatmap`: contingency of the authors' scales and the clusters (number of items). Rows are ordered by their main cluster; a row spread over several columns is an author scale that the map splits;
+-   `plot_alluvial`: where the items of the most-split author scales end up.
+
+#### The solution with the fewest fallacies
+
+
+``` r
+best$clusters %>% select(cluster, label, n_scales, n_items, definition)
+#> # A tibble: 64 × 5
+#>    cluster label                               n_scales n_items definition                
+#>      <int> <chr>                                  <int>   <int> <chr>                     
+#>  1       1 Interpersonal Warmth                       1      10 Displays kindness, compas…
+#>  2       2 Interpersonal Sensitivity                  1      14 Awareness and responsiven…
+#>  3       3 Conscientiousness                          1       4 Exhibits organization, di…
+#>  4       4 Extraverted Assertiveness                  1      12 Displays leadership and d…
+#>  5       5 Leadership and Influence                   1      11 Ability and willingness t…
+#>  6       6 Classroom Engagement                       1       7 Actively participating in…
+#>  7       7 Preference for Clarity                     1       4 Strong desire for clear, …
+#>  8       8 Social Reserve                             1       8 Maintaining a low profile…
+#>  9       9 Practical Thinking                         1       8 Focuses on concrete, tang…
+#> 10      10 Interpersonal Trust and Forgiveness        2      25 Confidence in others' hon…
+#> # ℹ 54 more rows
+```
+
+
+``` r
+best$plot_circle
+```
+
+![plot of chunk circle](figures/b5_item_scale_clusters-circle-1.png)
+
+
+``` r
+best$plot_iclust
+```
+
+![plot of chunk iclust](figures/b5_item_scale_clusters-iclust-1.png)
+
+
+``` r
+best$plot_heatmap
+```
+
+![plot of chunk heatmap](figures/b5_item_scale_clusters-heatmap-1.png)
+
+
+``` r
+best$plot_alluvial
+```
+
+![plot of chunk alluvial](figures/b5_item_scale_clusters-alluvial-1.png)
+
+#### The solution with 48 clusters
+
+
+``` r
+fine$clusters %>% select(cluster, label, n_scales, n_items, scales)
+#> # A tibble: 48 × 5
+#>    cluster label                               n_scales n_items scales                    
+#>      <int> <chr>                                  <int>   <int> <chr>                     
+#>  1       1 Interpersonal Warmth                       1      10 Interpersonal Warmth      
+#>  2       2 Interpersonal Sensitivity                  1      14 Interpersonal Sensitivity 
+#>  3       3 Conscientiousness                          1       4 Conscientiousness         
+#>  4       4 Social Assertiveness                       2      23 Extraverted Assertiveness…
+#>  5       5 Classroom Engagement                       1       7 Classroom Engagement      
+#>  6       6 Preference for Clarity                     1       4 Preference for Clarity    
+#>  7       7 Social Reserve                             1       8 Social Reserve            
+#>  8       8 Practical Thinking                         1       8 Practical Thinking        
+#>  9       9 Interpersonal Trust and Forgiveness        2      25 Interpersonal Forgiveness…
+#> 10      10 Respect for Authority                      1       6 Respect for Authority     
+#> # ℹ 38 more rows
+fine$clusters %>% filter(n_scales > 1) %>% select(label, definition)
+#> # A tibble: 17 × 2
+#>    label                                definition                                        
+#>    <chr>                                <chr>                                             
+#>  1 Social Assertiveness                 Exhibits leadership qualities, confidently influe…
+#>  2 Interpersonal Trust and Forgiveness  Confidence in others' honesty and intentions, wil…
+#>  3 Social Engagement Preference         Inclination toward enjoying social interactions, …
+#>  4 Empathy and Altruism                 Experiencing concern and sympathy for others' fee…
+#>  5 Social Influence and Manipulation    Ability to engage others through charm, persuasio…
+#>  6 Artistic Appreciation and Creativity Engagement with and valuing of art, beauty, and c…
+#>  7 Intellectual Curiosity 1             Engagement with abstract concepts, originality in…
+#>  8 Emotional Well-Being                 Experiences of positive emotions such as happines…
+#>  9 Positive Outlook                     Maintains optimism and a hopeful perspective thro…
+#> 10 Orderliness and Organization         Maintaining neatness, tidiness, and systematic ar…
+#> 11 Task Completion and Reliability      Consistently executing plans and duties efficient…
+#> 12 Academic Diligence                   Consistent engagement in study activities charact…
+#> 13 Emotional Stability                  Maintains calmness and composure under stress, co…
+#> 14 Social Confidence                    Comfort and ease in social interactions, includin…
+#> 15 Excessive Worry                      Persistent and intense concerns about various sit…
+#> 16 Reflective Understanding             Engagement in deep thinking about oneself and oth…
+#> 17 Sensation Seeking                    Engaging in bold, risky, and thrilling activities…
+```
+
+
+``` r
+fine$plot_circle
+```
+
+![plot of chunk circle-48](figures/b5_item_scale_clusters-circle-48-1.png)
+
+
+``` r
+fine$plot_iclust
+```
+
+![plot of chunk iclust-48](figures/b5_item_scale_clusters-iclust-48-1.png)
+
+
+``` r
+fine$plot_heatmap
+```
+
+![plot of chunk heatmap-48](figures/b5_item_scale_clusters-heatmap-48-1.png)
+
+
+``` r
+fine$plot_alluvial
+```
+
+![plot of chunk alluvial-48](figures/b5_item_scale_clusters-alluvial-48-1.png)
+
+A coarse solution with five clusters, compared with the Big Five domains of the items:
+
+
+``` r
+five <- scale_cluster_solution(sc, k = 5, by = "domain")
+five$clusters %>% select(cluster, label, n_scales, n_items)
+#> # A tibble: 5 × 4
+#>   cluster label                                n_scales n_items
+#>     <int> <chr>                                   <int>   <int>
+#> 1       1 Social Assertiveness and Cooperation        9      78
+#> 2       2 Empathy and Altruism                       17     174
+#> 3       3 Openness and Positivity                    14     135
+#> 4       4 Task Completion and Organization            8      96
+#> 5       5 Emotional Stability                        22     225
+five$plot_heatmap
+```
+
+![plot of chunk five](figures/b5_item_scale_clusters-five-1.png)
+
+## Save results
+
+
+``` r
+out_dir <- "results"
+dir.create(out_dir, showWarnings = FALSE)
+writexl::write_xlsx(
+  list(fallacies_by_k = sc$fallacies,
+       clusters_by_k  = sc$clusters,
+       solutions_by_k = sc$solutions,
+       item_clusters  = scales,
+       best_clusters  = best$clusters,
+       best_items     = best$items,
+       fine_clusters  = fine$clusters,
+       fine_items     = fine$items,
+       tree_nodes     = sc$tree_nodes),
+  file.path(out_dir, "b5_item_scale_clusters.xlsx")
+)
+ggsave(file.path(out_dir, "fallacies_by_k.png"), plot_fallacies_by_k(sc),
+       width = 9, height = 5, bg = "white")
+ggsave(file.path(out_dir, "circle.png"), best$plot_circle, width = 12, height = 12, bg = "white")
+ggsave(file.path(out_dir, "circle_48.png"), fine$plot_circle, width = 12, height = 12, bg = "white")
+ggsave(file.path(out_dir, "iclust.png"), best$plot_iclust, width = 12, height = 17, bg = "white")
+ggsave(file.path(out_dir, "iclust_48.png"), fine$plot_iclust, width = 9, height = 11, bg = "white")
+ggsave(file.path(out_dir, "heatmap.png"), best$plot_heatmap, width = 9, height = 15, bg = "white")
+ggsave(file.path(out_dir, "alluvial.png"), best$plot_alluvial, width = 11, height = 9, bg = "white")
+ggsave(file.path(out_dir, "heatmap_48.png"), fine$plot_heatmap, width = 12, height = 15, bg = "white")
+ggsave(file.path(out_dir, "alluvial_48.png"), fine$plot_alluvial, width = 11, height = 9, bg = "white")
+```
+
+## References
+
+-   Grootendorst, M. (2022). BERTopic: Neural topic modeling with a class-based TF-IDF procedure. *arXiv:2203.05794*.
+-   Wulff, D. U., & Mata, R. (2025). Semantic embeddings reveal and address taxonomic incommensurability in psychological measurement. *Nature Human Behaviour, 9*(5), 944–954. https://doi.org/10.1038/s41562-024-02089-y

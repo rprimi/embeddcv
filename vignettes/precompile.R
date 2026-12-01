@@ -14,7 +14,7 @@ local({
   on.exit(setwd(old_wd), add = TRUE)
 
   vignettes <- c("bfi2_facetmap", "b5_jingle_jangle",
-                 "b5_empirical_relabeling", "b5_empirical_relabeling_harmonized")
+                 "b5_item_scale_clusters")
   if (exists("only_vignettes")) vignettes <- only_vignettes   # e.g. to rebuild just one
 
   for (v in vignettes) {

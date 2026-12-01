@@ -45,8 +45,10 @@ Imports:
     umap,
     viridisLite
 Suggests:
+    dbscan,
     EGAnet,
     ellmer,
+    ggalluvial,
     knitr,
     mclust,
     rmarkdown,

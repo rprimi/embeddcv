@@ -8,7 +8,7 @@ definition_template()
 }
 \value{
 A character string, the template used by \code{\link[=harmonize_definitions]{harmonize_definitions()}}
-and, optionally, by \code{\link[=empirical_relabeling]{empirical_relabeling()}}.
+and, optionally, by \code{\link[=label_clusters]{label_clusters()}} and \code{\link[=scale_clusters]{scale_clusters()}}.
 }
 \description{
 A template for definitions of psychological (trait) scales, following
