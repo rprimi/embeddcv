@@ -1,7 +1,8 @@
 # Item and scale clustering pipeline
 #
 # Phase A: item_clusters() -> label_clusters()
-# Phase B: scale_clusters() -> plot_fallacies_by_k() -> scale_cluster_solution()
+# Phase B: scale_clusters() -> plot_fallacies_by_k() -> scale_cluster_solution(),
+#          plot_scale_tree()
 
 #' Cluster items on a reduced embedding space (phase A)
 #'
@@ -613,3 +614,148 @@ embeddcv_plot_iclust <- function(x, k, wrap = 20, label_space = 2.5) {
     ggplot2::theme_void() +
     ggplot2::theme(plot.title = ggplot2::element_text(hjust = .5))
 }
+
+#' Interactive tree of the scale clustering
+#'
+#' Dendrogram (plotly) of the hierarchical clustering of the scales. The input
+#' scales are on the left (y axis); each merge is a node at the number of
+#' clusters `k` where it first appears, and moving right `k` decreases. Nodes
+#' are coloured by the cluster they belong to at `colour_k`; merges that only
+#' appear below it are grey. Hovering
+#' a scale shows its label, definition and items; hovering a merge shows its
+#' label and definition, the range of `k` where it exists, its number of
+#' items and its semantic alpha and beta.
+#'
+#' @param x Output of [scale_clusters()].
+#' @param k Smallest number of clusters shown: merges below it are left out.
+#'   Default: the smallest `k` scored.
+#' @param mark_k Optional values of `k` marked with a dotted vertical line,
+#'   e.g. the solutions you chose.
+#' @param colour_k Solution whose clusters give the colours. Default: the
+#'   smallest `mark_k`, or `k` when no `mark_k` is given.
+#' @param show_text Print the label of each merge next to its node (hover
+#'   always shows it).
+#' @param wrap Width used to wrap definitions and items in the hover box.
+#' @param max_items Maximum number of items listed in the hover of a scale.
+#' @param height Plot height in pixels. Defaults to 16 px per scale.
+#'
+#' @return A plotly object.
+#' @export
+plot_scale_tree <- function(x, k = min(x$fallacies$k), mark_k = NULL,
+                            colour_k = if (length(mark_k)) min(mark_k) else k,
+                            show_text = TRUE, wrap = 60, max_items = 15, height = NULL) {
+  n <- nrow(x$scales)
+  tn <- x$tree_nodes[seq_len(n - k), ]
+  tn$x <- n - tn$node                                  # k where the merge appears
+  br <- function(s) gsub("\n", "<br>", stringr::str_wrap(s, wrap))
+  fmt <- function(v) sub("^0", "", sprintf("%.2f", v))
+
+  # y: scales in dendrogram order; a merge sits at the mean of its parts
+  leaf_y <- stats::setNames(seq_len(n), x$tree$order)
+  y_of <- function(j) if (j < 0) leaf_y[[as.character(-j)]] else tn$y[j]
+  x_of <- function(j) if (j < 0) n else tn$x[j]
+  tn$y <- NA_real_
+  for (i in seq_len(nrow(tn))) tn$y[i] <- mean(c(y_of(tn$child_1[i]), y_of(tn$child_2[i])))
+
+  # colour: the cluster each node belongs to at `colour_k`; merges that
+  # appear only below it are grey
+  n_col <- min(nrow(tn), n - colour_k)
+  root <- c(stats::setNames(-seq_len(n), paste0("s", seq_len(n))),
+            stats::setNames(seq_len(nrow(tn)), paste0("n", seq_len(nrow(tn)))))
+  key <- function(j) ifelse(j < 0, paste0("s", -j), paste0("n", j))
+  for (i in rev(seq_len(n_col))) root[key(c(tn$child_1[i], tn$child_2[i]))] <- root[key(i)]
+  root[root > n_col] <- 0L
+  merged_roots <- unique(root[root > 0])
+  merged_roots <- merged_roots[order(tn$y[merged_roots])]
+  pal <- stats::setNames(
+    embeddcv_relabel_palette(length(merged_roots), "magma", begin = .1, end = .85),
+    merged_roots)
+  col_of <- function(j) {
+    r <- root[key(j)]
+    ifelse(r > 0, pal[as.character(r)], "#8F9AA3")
+  }
+
+  # segments: each part runs from its own k to the k of its merge, then a
+  # vertical line joins the two parts; clusters left at the end run to `k`
+  parent <- integer(n + nrow(tn))
+  names(parent) <- c(paste0("s", seq_len(n)), paste0("n", seq_len(nrow(tn))))
+  for (i in seq_len(nrow(tn))) parent[key(c(tn$child_1[i], tn$child_2[i]))] <- i
+  ends <- lapply(names(parent), function(nm) {
+    j <- if (startsWith(nm, "s")) -as.integer(substring(nm, 2)) else as.integer(substring(nm, 2))
+    data.frame(x = x_of(j), xend = if (parent[[nm]] > 0) tn$x[parent[[nm]]] else k,
+               y = y_of(j), yend = y_of(j))
+  })
+  joins <- lapply(seq_len(nrow(tn)), function(i) {
+    data.frame(x = tn$x[i], xend = tn$x[i],
+               y = y_of(tn$child_1[i]), yend = y_of(tn$child_2[i]))
+  })
+  segs <- do.call(rbind, c(ends, joins))
+
+  # hover of the scales: label, definition, items
+  items_of <- split(x$items$item_text, x$items$scale_id)
+  leaves <- data.frame(
+    x = n, y = leaf_y[as.character(seq_len(n))], col = col_of(-seq_len(n)),
+    hover = vapply(seq_len(n), function(j) {
+      it <- items_of[[x$scales$scale_id[j]]]
+      more <- length(it) - max_items
+      it <- gsub("\n", "<br>&nbsp;&nbsp;", stringr::str_wrap(utils::head(it, max_items), wrap - 2))
+      paste0("<b>", x$scales$label[j], "</b><br>scale ", x$scales$scale_id[j], " | ",
+             length(items_of[[x$scales$scale_id[j]]]), " items<br><br>",
+             br(x$scales$definition[j]), "<br><br><i>Items:</i><br>",
+             paste0("\u2022 ", it, collapse = "<br>"),
+             if (more > 0) paste0("<br>... and ", more, " more"))
+    }, character(1))
+  )
+
+  # hover of the merges: label, k range, size, alpha, beta, definition
+  # range of k where each merge exists, from the full tree
+  full <- x$tree_nodes
+  full_parent <- integer(nrow(full))
+  for (i in seq_len(nrow(full))) {
+    ch <- c(full$child_1[i], full$child_2[i])
+    full_parent[ch[ch > 0]] <- i
+  }
+  k_low <- ifelse(full_parent[seq_len(nrow(tn))] > 0,
+                  n - full_parent[seq_len(nrow(tn))] + 1, 1)
+  nodes <- data.frame(
+    x = tn$x, y = tn$y, col = col_of(seq_len(nrow(tn))),
+    text = if (show_text) dplyr::coalesce(tn$label, "") else "",
+    hover = paste0(
+      "<b>", dplyr::coalesce(tn$label, "(not labeled)"), "</b><br>",
+      "k = ", tn$x, ifelse(k_low < tn$x, paste0(" to ", k_low), ""), " | ",
+      tn$n_scales, " scales | ", tn$n_items, " items<br>",
+      "\u03b1 = ", fmt(tn$alpha), " | \u03b2 = ", fmt(tn$beta), "<br><br>",
+      br(dplyr::coalesce(tn$definition, "")))
+  )
+
+  p <- plotly::plot_ly(height = height %||% (16 * n + 150))
+  p <- plotly::add_segments(p, data = segs, x = ~x, xend = ~xend, y = ~y, yend = ~yend,
+                            line = list(color = "#B8C0C6", width = 1),
+                            hoverinfo = "none", showlegend = FALSE)
+  p <- plotly::add_trace(p, data = leaves, x = ~x, y = ~y, type = "scatter", mode = "markers",
+                         hovertext = ~hover, hoverinfo = "text", showlegend = FALSE,
+                         marker = list(color = ~col, size = 6))
+  if (nrow(nodes) > 0) {
+    p <- plotly::add_trace(p, data = nodes, x = ~x, y = ~y, type = "scatter",
+                           mode = "markers+text", text = ~text, textposition = "top left",
+                           textfont = list(size = 9, color = mix_col(nodes$col, "black", .35)),
+                           hovertext = ~hover, hoverinfo = "text", showlegend = FALSE,
+                           marker = list(color = ~col, size = 8))
+  }
+  lines <- lapply(mark_k, function(m) {
+    list(type = "line", x0 = m, x1 = m, y0 = 0, y1 = n + 1,
+         line = list(dash = "dot", color = "grey40", width = 1))
+  })
+  plotly::layout(
+    p,
+    shapes = lines,
+    xaxis = list(title = "Number of clusters (k)", autorange = "reversed", zeroline = FALSE,
+                 range = c(n + 1, k - 1)),
+    yaxis = list(title = "", tickvals = seq_len(n),
+                 ticktext = x$scales$label[as.integer(names(leaf_y))],
+                 tickfont = list(size = 9), automargin = TRUE, zeroline = FALSE,
+                 showgrid = FALSE),
+    hoverlabel = list(align = "left")
+  )
+}
+

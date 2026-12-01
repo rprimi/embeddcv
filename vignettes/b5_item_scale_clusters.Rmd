@@ -264,6 +264,16 @@ Each solution has the same outputs:
 -   `plot_heatmap`: contingency of the authors' scales and the clusters (number of items). Rows are ordered by their main cluster; a row spread over several columns is an author scale that the map splits;
 -   `plot_alluvial`: where the items of the most-split author scales end up.
 
+#### The whole tree
+
+`plot_scale_tree()` draws the hierarchical clustering of the item clusters as an interactive dendrogram. Item clusters are on the left; each merge is a node at the number of clusters `k` where it first appears, so moving right means fewer clusters. Dotted lines mark the two solutions; colours are the clusters of the coarser one, and merges below it are grey. Hover over an item cluster to read its definition and items, and over a merge to read its label, definition, the range of `k` where it exists, its size and its semantic $\alpha$ and $\beta$.
+
+
+``` r
+# interactive (plotly): run it in your own session
+plot_scale_tree(sc, mark_k = c(k_best, k_fine))
+```
+
 #### The solution with the fewest fallacies
 
 
@@ -422,6 +432,8 @@ writexl::write_xlsx(
 )
 ggsave(file.path(out_dir, "fallacies_by_k.png"), plot_fallacies_by_k(sc),
        width = 9, height = 5, bg = "white")
+htmlwidgets::saveWidget(plot_scale_tree(sc, mark_k = c(k_best, k_fine)),
+                        file.path(out_dir, "scale_tree.html"))
 ggsave(file.path(out_dir, "circle.png"), best$plot_circle, width = 12, height = 12, bg = "white")
 ggsave(file.path(out_dir, "circle_48.png"), fine$plot_circle, width = 12, height = 12, bg = "white")
 ggsave(file.path(out_dir, "iclust.png"), best$plot_iclust, width = 12, height = 17, bg = "white")
