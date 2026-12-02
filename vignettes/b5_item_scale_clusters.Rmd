@@ -28,6 +28,8 @@ Build a map of constructs from the items up, and choose its number of clusters b
 
 The best map is the one with the fewest fallacies.
 
+Each step, function, argument and output is explained in detail in `vignette("b5_item_scale_clusters_explained")`.
+
 ## Libraries and data
 
 
@@ -51,6 +53,88 @@ count(items, test)
 #> 4      senna 162
 ```
 
+## Preparation: harmonize the item wording
+
+Embedding models encode form as well as content. Items written in the same frame ("I tend to ...", "I am someone who ...") look alike even when their content differs, and items of the same instrument look alike because they share its format: adjectives ("Talkative"), fragments ("Make friends easily"), third-person stems ("Is outgoing, sociable") or first-person sentences. These similarities are not psychological, but they enter the item clusters and the fallacy counts.
+
+`harmonize_text()` asks an LLM to rewrite each item as one plain first-person statement in the present tense (`item_template()`), keeping its psychological meaning: the same behaviour, thought or feeling, situation, intensity and direction. It removes only wording without content (stems such as "I am someone who", hedges such as "I tend to") and keeps wording that is content ("I like to", "I believe that", "rarely", "easily"). Each item is sent on its own, so content cannot move from one item to another. The same function harmonizes definitions with `type = "definition"` (template `definition_template()`).
+
+
+``` r
+llm_provider <- "openai"
+llm_model    <- "gpt-4.1-mini"
+llm_args     <- list(params = ellmer::params(temperature = 0))
+```
+
+
+``` r
+harmonize_items <- TRUE   # FALSE keeps the original wording
+
+cat(item_template())
+#> I <verb phrase: what the person typically thinks, feels or does>.
+#> 
+#> - One sentence in the first person singular and the present tense, usually starting with "I"
+#>   (keep another first-person form when starting with "I" would change the meaning).
+#> - A plain declarative statement: no questions, no lists of adjectives, no sentence fragments.
+#> - Plain, everyday words.
+#> - About as long as the original item; no longer than 20 words.
+
+items <- items %>%
+  mutate(item_original = item_en_text,
+         item_text = if (harmonize_items) {
+           harmonize_text(item_en_text, type = "item",
+                          provider = llm_provider, model = llm_model,
+                          chat_args = llm_args,
+                          cache_dir = file.path("emb_cache",
+                                                paste0("harmonize_items_", llm_model)))
+         } else item_en_text)
+
+# how many items changed, by instrument
+items %>%
+  group_by(test) %>%
+  summarise(n = n(), changed = sum(item_text != item_original))
+#> # A tibble: 4 × 3
+#>   test           n changed
+#>   <chr>      <int>   <int>
+#> 1 b5_aspects   100     100
+#> 2 bfi2          60      60
+#> 3 facetmap     386     185
+#> 4 senna        162     155
+
+# examples
+set.seed(1)
+items %>%
+  filter(item_text != item_original) %>%
+  group_by(test) %>%
+  slice_sample(n = 4) %>%
+  ungroup() %>%
+  select(test, item_original, item_text) %>%
+  knitr::kable()
+```
+
+
+
+|test       |item_original                                                                    |item_text                                                                        |
+|:----------|:--------------------------------------------------------------------------------|:--------------------------------------------------------------------------------|
+|b5_aspects |Take an interest in other people’s lives.                                        |I take an interest in other people’s lives.                                      |
+|b5_aspects |See that rules are observed.                                                     |I see that rules are observed.                                                   |
+|b5_aspects |Am quick to understand things.                                                   |I am quick to understand things.                                                 |
+|b5_aspects |Follow a schedule.                                                               |I follow a schedule.                                                             |
+|bfi2       |Is reliable, can always be counted on.                                           |I am reliable and can always be counted on.                                      |
+|bfi2       |Is polite, courteous to others.                                                  |I am polite and courteous to others.                                             |
+|bfi2       |Tends to be disorganized.                                                        |I am disorganized.                                                               |
+|bfi2       |Is efficient, gets things done.                                                  |I am efficient and get things done.                                              |
+|facetmap   |I am a loyal person.                                                             |I am loyal.                                                                      |
+|facetmap   |I often bubble with happiness.                                                   |I often feel very happy.                                                         |
+|facetmap   |I consult the library or the internet immediately if I want to know something.   |I consult the library or the internet immediately when I want to know something. |
+|facetmap   |As long as I am achieving my goals, I do not care how the people around me feel. |As long as I achieve my goals, I do not care how the people around me feel.      |
+|senna      |Cheer yourself up when you're sad                                                |I cheer myself up when I am sad.                                                 |
+|senna      |I don't see the fun in museums and art exhibitions                               |I do not see the fun in museums and art exhibitions.                             |
+|senna      |I rarely get excited about things                                                |I rarely get excited about things.                                               |
+|senna      |Ask help for teachers when you feel difficulties                                 |I ask teachers for help when I feel difficulties.                                |
+
+
+
 ## Phase A: item clusters
 
 ### 1. Item embeddings
@@ -70,12 +154,13 @@ embed <- function(text) {
                             model = "text-embedding-3-small"))
 }
 
+suffix <- if (harmonize_items) "_harmonized" else ""
+
 # cached in emb_cache/
-emb_file <- file.path("emb_cache", paste0("b5_items_", emb_model, ".rds"))
-if (!file.exists(emb_file)) saveRDS(embed(items$item_en_text), emb_file)
+emb_file <- file.path("emb_cache", paste0("b5_items_", emb_model, suffix, ".rds"))
+if (!file.exists(emb_file)) saveRDS(embed(items$item_text), emb_file)
 item_emb <- as.matrix(readRDS(emb_file))
 rownames(item_emb) <- items$item_id
-
 ```
 
 ### 2. Item-item cosine similarities
@@ -87,6 +172,56 @@ plot_similarity_distribution(item_cos, title = "Item-item similarities")
 ```
 
 ![plot of chunk item-cos](figures/b5_item_scale_clusters-item-cos-1.png)
+
+What harmonizing changed. Pairs of items from the same instrument share its format, so before harmonizing they are more similar than pairs from different instruments, whatever their content. The table compares the mean cosine of the two kinds of pairs with the original and the harmonized wording (the original embeddings are cached in `emb_cache/`).
+
+
+``` r
+emb_orig_file <- file.path("emb_cache", paste0("b5_items_", emb_model, ".rds"))
+if (!file.exists(emb_orig_file)) saveRDS(embed(items$item_original), emb_orig_file)
+cos_orig <- cosine_matrix(as.matrix(readRDS(emb_orig_file)))
+
+ut <- upper.tri(item_cos)
+same_test <- outer(items$test, items$test, "==")[ut]
+pairs <- tibble(same_test, original = cos_orig[ut], harmonized = item_cos[ut])
+
+pairs %>%
+  pivot_longer(c(original, harmonized), names_to = "wording", values_to = "cos") %>%
+  group_by(wording) %>%
+  summarise(within_test = mean(cos[same_test]), between_tests = mean(cos[!same_test]),
+            gap = within_test - between_tests,
+            q25 = quantile(cos, .25), q75 = quantile(cos, .75))
+#> # A tibble: 2 × 6
+#>   wording    within_test between_tests      gap   q25   q75
+#>   <chr>            <dbl>         <dbl>    <dbl> <dbl> <dbl>
+#> 1 harmonized       0.265         0.269 -0.00368 0.210 0.316
+#> 2 original         0.251         0.209  0.0421  0.162 0.279
+
+# item pairs whose similarity dropped most: shared wording, different content
+pair_idx <- which(ut, arr.ind = TRUE)
+pairs %>%
+  mutate(item_1 = items$item_original[pair_idx[, 1]],
+         item_2 = items$item_original[pair_idx[, 2]],
+         drop = original - harmonized) %>%
+  slice_max(drop, n = 8) %>%
+  select(item_1, item_2, original, harmonized) %>%
+  knitr::kable(digits = 2)
+```
+
+
+
+|item_1                           |item_2                                  | original| harmonized|
+|:--------------------------------|:---------------------------------------|--------:|----------:|
+|I am an original thinker.        |I am full of ideas.                     |     0.56|       0.30|
+|Tends to be quiet.               |Tends to feel depressed, blue.          |     0.52|       0.29|
+|I am an original thinker.        |I am a very reliable person.            |     0.35|       0.14|
+|I am inclined to forgive others. |I suspect people have second intentions |     0.42|       0.21|
+|I am an original thinker.        |I am a highly disciplined person.       |     0.40|       0.18|
+|Tends to be lazy.                |Tends to feel depressed, blue.          |     0.47|       0.26|
+|I am an original thinker.        |I am decisive                           |     0.40|       0.20|
+|I am an original thinker.        |I am extremely ambitious.               |     0.38|       0.18|
+
+
 
 ### 3. Reduce and cluster the items
 
@@ -101,15 +236,23 @@ item_sol
 #>    <chr>        <int>   <int>
 #>  1 bfi2_bfi2_5     20       1
 #>  2 bfi2_bfi2_50    20       1
-#>  3 bfi2_bfi2_75    20       2
-#>  4 bfi2_bfi2_76    20       2
-#>  5 bfi2_bfi2_15    20       1
-#>  6 bfi2_bfi2_30    20       1
-#>  7 bfi2_bfi2_45    20       1
-#>  8 bfi2_bfi2_60    20       1
+#>  3 bfi2_bfi2_75    20       1
+#>  4 bfi2_bfi2_76    20       1
+#>  5 bfi2_bfi2_15    20       2
+#>  6 bfi2_bfi2_30    20       2
+#>  7 bfi2_bfi2_45    20       2
+#>  8 bfi2_bfi2_60    20       2
 #>  9 bfi2_bfi2_10    20       1
-#> 10 bfi2_bfi2_25    20       1
+#> 10 bfi2_bfi2_25    20       3
 #> # ℹ 43,178 more rows
+head(attr(item_sol, "coords"))
+#>                     dim1       dim2     dim3      dim4      dim5
+#> bfi2_bfi2_5  -0.29777882 -0.4424826 1.156470 -1.260306 1.1048418
+#> bfi2_bfi2_50 -0.24079369 -0.5086885 1.217809 -1.363899 0.9962936
+#> bfi2_bfi2_75 -0.29621537 -0.3831318 1.101228 -1.192019 1.3192608
+#> bfi2_bfi2_76 -0.51385808 -0.4733320 1.383345 -1.159790 1.3757033
+#> bfi2_bfi2_15  0.16939181 -0.5478651 1.327653 -1.581622 0.4445089
+#> bfi2_bfi2_30  0.05883363 -0.5063385 1.274219 -1.591393 0.5610414
 ```
 
 Choose how fine the item clusters should be. They are the building blocks of phase B, so they should be small and homogeneous (here about 10 items each).
@@ -125,7 +268,7 @@ items <- items %>%
 
 items %>% count(scale_id) %>% pull(n) %>% summary()
 #>    Min. 1st Qu.  Median    Mean 3rd Qu.    Max. 
-#>    3.00    7.00   10.00   10.11   12.75   22.00
+#>    3.00    6.00   10.00   10.11   13.75   23.00
 ```
 
 ### 4. Label and define each item cluster
@@ -134,13 +277,10 @@ items %>% count(scale_id) %>% pull(n) %>% summary()
 
 
 ``` r
-llm_provider <- "openai"
-llm_model    <- "gpt-4.1-mini"
-llm_args     <- list(params = ellmer::params(temperature = 0))
-cache_dir    <- file.path("emb_cache", paste0("clusters_", emb_model, "_", llm_model))
+cache_dir <- file.path("emb_cache", paste0("clusters_", emb_model, "_", llm_model))
 
 scales <- label_clusters(
-  items$item_en_text, items$scale_id, item_emb,
+  items$item_text, items$scale_id, item_emb,
   provider = llm_provider, model = llm_model, chat_args = llm_args,
   cache_dir = cache_dir
 ) %>%
@@ -148,18 +288,18 @@ scales <- label_clusters(
 
 scales
 #> # A tibble: 70 × 4
-#>    scale_id n_items label                            definition                           
-#>    <chr>      <int> <chr>                            <chr>                                
-#>  1 T1            12 Creativity and Artistic Interest Engagement with and appreciation for…
-#>  2 T10           22 Task Efficiency and Planning     Effective organization and execution…
-#>  3 T11           11 Task Completion                  Consistently carrying tasks through …
-#>  4 T12           10 Reliability and Loyalty          Consistently demonstrating dependabi…
-#>  5 T13           12 Extraverted Assertiveness        Displays leadership and dominance th…
-#>  6 T14           11 Leadership and Influence         Ability and willingness to guide, di…
-#>  7 T15           13 Depressive Mood                  Experiences characterized by persist…
-#>  8 T16            3 Energy Level                     A state characterized by high physic…
-#>  9 T17            7 Joyful Expressiveness            Experiencing and displaying high lev…
-#> 10 T18           17 Empathy and Openness             Experiencing concern and understandi…
+#>    scale_id n_items label                       definition                                
+#>    <chr>      <int> <chr>                       <chr>                                     
+#>  1 T1            12 Artistic Appreciation       Engagement with and valuing of art, music…
+#>  2 T10           13 Task Completion             Consistently initiating and successfully …
+#>  3 T11           19 Task Planning and Diligence Careful organization and thoughtful prepa…
+#>  4 T12            8 Reliability and Loyalty     Consistent dependability and trustworthin…
+#>  5 T13            7 Impulsivity                 Engaging in actions quickly without caref…
+#>  6 T14           14 Leadership Assertiveness    Exerting influence by confidently express…
+#>  7 T15           10 Social Influence            Ability to engage, persuade, and captivat…
+#>  8 T16            9 Assertiveness               Expressing oneself confidently and boldly…
+#>  9 T17           15 Emotional Engagement        Experiencing a wide range of emotions inc…
+#> 10 T18           13 Social Reserve              A tendency to be quiet, modest, and reser…
 #> # ℹ 60 more rows
 ```
 
@@ -179,7 +319,7 @@ The ruler is the same for every `k`: the cutoffs are the 25th and 75th percentil
 
 ``` r
 sc <- scale_clusters(
-  items     = items %>% select(item_id, item_text = item_en_text, scale_id,
+  items     = items %>% select(item_id, item_text, scale_id,
                                test, domain, author_scale),
   item_emb  = item_emb,
   scales    = scales,
@@ -192,10 +332,10 @@ sc <- scale_clusters(
 
 sc$thresholds
 #>  scale_low  label_low scale_high label_high 
-#>  0.1618147  0.2636216  0.2791819  0.3935946
+#>  0.2096685  0.2722078  0.3155279  0.4032071
 ```
 
-Fallacies across `k`. The dashed line is the input taxonomy (the 70 item clusters of phase A); the dotted line marks the solution with the fewest fallacies.
+Fallacies across `k`. The dashed line is the input taxonomy (the 70 item clusters of phase A); the dotted line marks the solution with the fewest fallacies below it.
 
 
 ``` r
@@ -210,11 +350,11 @@ sc$fallacies %>% slice_min(fallacy_sum, n = 5)
 #> # A tibble: 5 × 6
 #>       k n_pairs jingle jangle fallacy_sum per_1000
 #>   <int>   <int>  <int>  <int>       <int>    <dbl>
-#> 1    64  250278   9773   5406       15179     60.6
-#> 2    61  250278   9329   5910       15239     60.9
-#> 3    60  250278   9443   5806       15249     60.9
-#> 4    62  250278  10243   5278       15521     62.0
-#> 5    59  250278   9929   5673       15602     62.3
+#> 1    69  250278   7672   6451       14123     56.4
+#> 2    68  250278   8061   6170       14231     56.9
+#> 3    67  250278   8239   6096       14335     57.3
+#> 4    70  250278   7471   6984       14455     57.8
+#> 5    66  250278   8102   6512       14614     58.4
 ```
 
 The summary of all solutions is in three tidy tables: `sc$fallacies` (one row per `k`), `sc$solutions` (`k`, `scale_id`, `cluster`) and `sc$clusters` (`k`, `cluster`, label, definition).
@@ -223,42 +363,43 @@ The summary of all solutions is in three tidy tables: `sc$fallacies` (one row pe
 ``` r
 sc$clusters %>% filter(k == 5) %>% select(cluster, n_scales, n_items, label, definition)
 #> # A tibble: 5 × 5
-#>   cluster n_scales n_items label                                definition                
-#>     <int>    <int>   <int> <chr>                                <chr>                     
-#> 1       1       14     135 Openness and Positivity              Engagement with complex i…
-#> 2       2        8      96 Task Completion and Organization     Consistent dedication to …
-#> 3       3       22     225 Emotional Stability                  Capacity to maintain calm…
-#> 4       4        9      78 Social Assertiveness and Cooperation Engages actively and conf…
-#> 5       5       17     174 Empathy and Altruism                 Experiencing concern and …
+#>   cluster n_scales n_items label                            definition                    
+#>     <int>    <int>   <int> <chr>                            <chr>                         
+#> 1       1       14     146 Creative Imagination             Engagement with artistic and …
+#> 2       2        7      98 Task Completion and Organization Effective management and exec…
+#> 3       3       16     170 Emotional Stability              Capacity to maintain calmness…
+#> 4       4       15     153 Interpersonal Compassion         Experiencing concern and symp…
+#> 5       5       18     141 Reflective Anxiety               A psychological state charact…
 ```
 
-### 9. Extract one solution
+### 9. Extract solutions
 
 `scale_cluster_solution()` returns the clusters and the items of one solution, with its figures. `by` names another grouping of the items to compare the clusters with, here the authors' original scales.
 
-Two solutions are shown. With very few clusters there are almost no jangles (broad clusters rarely separate similar items), so the count there is jingles only; the solution with the fewest fallacies is therefore a coarse one. The finer solution, with 48 clusters, is in the region where jingles and jangles trade off.
+Two solutions are shown: 21 clusters, a broad map between the Big Five domains and the facets, and 48 clusters, a fine map where jingles and jangles trade off. Where the minimum of the curve falls depends on the items, their wording and the number of item clusters of phase A; the minimum of the total is a guide, so choose the solution whose resolution fits the purpose.
 
 
 ``` r
-k_best <- sc$fallacies %>% filter(k < k_items) %>% slice_min(fallacy_sum, n = 1) %>% pull(k)
+k_mid  <- 21
 k_fine <- 48
 
-best <- scale_cluster_solution(sc, k = k_best, by = "author_scale")
+mid  <- scale_cluster_solution(sc, k = k_mid,  by = "author_scale")
 fine <- scale_cluster_solution(sc, k = k_fine, by = "author_scale")
 
-bind_rows(best$fallacies, fine$fallacies, sc$fallacies %>% filter(k == k_items))
+bind_rows(mid$fallacies, fine$fallacies, sc$fallacies %>% filter(k == k_items))
 #> # A tibble: 3 × 6
 #>       k n_pairs jingle jangle fallacy_sum per_1000
 #>   <int>   <int>  <int>  <int>       <int>    <dbl>
-#> 1    64  250278   9773   5406       15179     60.6
-#> 2    48  250278  11937   5150       17087     68.3
-#> 3    70  250278   9570   7615       17185     68.7
+#> 1    21  250278  12286   3668       15954     63.7
+#> 2    48  250278  10252   5259       15511     62.0
+#> 3    70  250278   7471   6984       14455     57.8
 ```
 
 Each solution has the same outputs:
 
 -   `clusters`: label, definition, size and the item clusters it contains;
 -   `items`: every item with its item cluster and final cluster;
+-   `fallacies`: the row of `sc$fallacies` for this `k`;
 -   `plot_circle`: the item clusters of phase A around the circle, each linked to its final cluster (as in Wulff & Mata, 2025, Fig. 4C). Node and label size grow with the number of item clusters merged; item clusters left on their own are grey;
 -   `plot_iclust`: ICLUST-style diagram of the merges below the solution (as in `psych::ICLUST`). Item clusters are boxes; merged clusters are ellipses with their label, semantic $\alpha$ ($k\bar{c}/(1+(k-1)\bar{c})$, with $\bar{c}$ the mean item-item cosine), $\beta$ (split-half between the two merged parts; a low $\beta$ flags a merge of heterogeneous content) and number of items. Arrows carry the cosine between each part and the merged cluster. All merges are in `sc$tree_nodes`;
 -   `plot_heatmap`: contingency of the authors' scales and the clusters (number of items). Rows are ordered by their main cluster; a row spread over several columns is an author scale that the map splits;
@@ -271,99 +412,133 @@ Each solution has the same outputs:
 
 ``` r
 # interactive (plotly): run it in your own session
-plot_scale_tree(sc, mark_k = c(k_best, k_fine))
+plot_scale_tree(sc, mark_k = c(k_mid, k_fine))
 ```
 
-#### The solution with the fewest fallacies
+#### The solution with 21 clusters
 
 
 ``` r
-best$clusters %>% select(cluster, label, n_scales, n_items, definition)
-#> # A tibble: 64 × 5
-#>    cluster label                               n_scales n_items definition                
-#>      <int> <chr>                                  <int>   <int> <chr>                     
-#>  1       1 Interpersonal Warmth                       1      10 Displays kindness, compas…
-#>  2       2 Interpersonal Sensitivity                  1      14 Awareness and responsiven…
-#>  3       3 Conscientiousness                          1       4 Exhibits organization, di…
-#>  4       4 Extraverted Assertiveness                  1      12 Displays leadership and d…
-#>  5       5 Leadership and Influence                   1      11 Ability and willingness t…
-#>  6       6 Classroom Engagement                       1       7 Actively participating in…
-#>  7       7 Preference for Clarity                     1       4 Strong desire for clear, …
-#>  8       8 Social Reserve                             1       8 Maintaining a low profile…
-#>  9       9 Practical Thinking                         1       8 Focuses on concrete, tang…
-#> 10      10 Interpersonal Trust and Forgiveness        2      25 Confidence in others' hon…
-#> # ℹ 54 more rows
+mid$clusters %>% select(cluster, label, n_scales, n_items, definition) %>% knitr::kable()
 ```
+
+
+
+| cluster|label                                      | n_scales| n_items|definition                                                                                                                                                                                                                                                                                                                                                                          |
+|-------:|:------------------------------------------|--------:|-------:|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+|       1|Respect and Equality                       |        3|      40|Valuing and treating others with fairness, dignity, and respect, upholding rules and authority, embracing tradition and universal beliefs, and committing to justice and equal rights for all individuals regardless of differences.                                                                                                                                                |
+|       2|Empathy and Compassion                     |        5|      56|Experiencing and understanding others' emotions, showing kindness, sympathy, and concern for their well-being, offering help and forgiveness, and being considerate of their feelings and needs even at personal cost.                                                                                                                                                              |
+|       3|Support for Harsh Punishment               |        1|       6|Endorsement of strict and severe penalties for wrongdoing, including physical discipline for children, harsh legal consequences for criminals, and capital punishment for serious offenses, emphasizing retribution and deterrence through tough measures.                                                                                                                          |
+|       4|Aggressive Provocation                     |        3|      19|Engaging in behaviors that intentionally provoke conflict, insult, or anger in others, including starting arguments, using threats or violence, mocking, teasing, and seeking revenge or dominance through confrontational actions.                                                                                                                                                 |
+|       5|Interpersonal Trust                        |        3|      32|Confidence in the honesty, reliability, and good intentions of others, including willingness to believe in their truthfulness, keep secrets, and rely on them without suspicion or expectation of betrayal.                                                                                                                                                                         |
+|       6|Task Initiation                            |        1|       4|Ability to begin tasks promptly and independently without requiring external motivation or encouragement.                                                                                                                                                                                                                                                                           |
+|       7|Task Completion and Organization           |        6|      94|Effective management and execution of tasks through planning, persistence, and discipline. This includes maintaining order, adhering to deadlines, delivering high-quality work, and following through on commitments despite obstacles or distractions.                                                                                                                            |
+|       8|Emotional Stability                        |        5|      65|Consistent ability to remain calm, composed, and in control of emotions under stress or provocation, with low levels of anxiety, irritability, anger, and nervousness, and quick recovery from emotional disturbances.                                                                                                                                                              |
+|       9|Classroom Engagement                       |        1|       8|Active involvement in classroom interactions, including paying attention to peers, asking questions, seeking help from teachers, and expressing understanding or confusion during lessons, while overcoming hesitation or embarrassment to participate.                                                                                                                             |
+|      10|Social Confidence and Assertiveness        |       10|      97|Confidence in social interactions characterized by outgoingness, leadership, decisiveness, and ease in making friends. Comfort with oneself and others, ability to take charge, express opinions openly, and behave boldly in social situations. Includes reliability, competence, and the capacity to make others feel at ease.                                                    |
+|      11|Artistic Appreciation                      |        2|      20|Recognition and enjoyment of art, beauty, and aesthetic experiences in various forms such as literature, music, nature, and architecture, including an interest in artistic activities and the ability to perceive subtle patterns and beauty that others might overlook.                                                                                                           |
+|      12|Focused Absorption                         |        2|      32|Experiencing deep engagement and emotional involvement in artistic, imaginative, or sensory experiences while maintaining the ability to concentrate on tasks and resist distractions. This includes immersive attention to music, art, media, and fantasies, alongside sustained focus on goal-directed activities without losing track due to external or internal interruptions. |
+|      13|Creative Imagination                       |        4|      51|Ability to generate original ideas, think abstractly and deeply, solve complex problems, and express oneself through inventive and artistic outlets. It involves curiosity about diverse subjects, a preference for complexity, and a tendency to approach situations in unconventional and imaginative ways.                                                                       |
+|      14|Thrill Seeking                             |        2|       8|Engagement in activities that involve excitement, danger, or intense physical sensations, often pursued for the exhilaration and adrenaline rush they provide.                                                                                                                                                                                                                      |
+|      15|Positive Emotional Vitality                |        4|      35|Experiencing high energy, enthusiasm, and optimism, expressing emotions openly, maintaining a strong sense of humor even in adversity, feeling deep gratitude, enjoying life actively, and consistently finding happiness and positivity in daily experiences.                                                                                                                      |
+|      16|Decision-Making Style                      |        3|      19|The construct reflects how individuals approach decisions, balancing emotional intuition and logical analysis, their openness to differing viewpoints, flexibility in beliefs, and the speed or difficulty experienced when making choices, including tendencies toward postponement and rumination.                                                                                |
+|      17|Intellectual and Cultural Curiosity        |        2|      14|Engagement with abstract, philosophical, and theoretical ideas, along with an openness to exploring diverse cultures, spiritual beliefs, and complex concepts through discussion and learning.                                                                                                                                                                                      |
+|      18|Risk Aversion and Preference for Stability |        2|      15|A strong preference for familiar, safe, and clearly defined situations combined with avoidance of change, novelty, and physical or financial risks. This construct reflects cautiousness, adherence to rules, and persistence in stable environments without challenging norms or engaging in risky behaviors.                                                                      |
+|      19|Social Engagement                          |        4|      29|A preference for interacting with others, enjoying conversations and group activities, feeling energized by social attention, and seeking companionship rather than solitude or isolation.                                                                                                                                                                                          |
+|      20|Depression and Envy                        |        2|      12|Experiencing persistent sadness, hopelessness, and feelings of being overwhelmed, combined with intense frustration and resentment toward others' success and possessions, marked by frequent envy and emotional torment related to social comparisons.                                                                                                                             |
+|      21|Reflective Worrying                        |        5|      52|An intense focus on analyzing oneself and others, combined with frequent doubts, self-criticism, and persistent concerns about negative outcomes, social judgment, and past mistakes. This construct involves both deep reflection and a tendency to worry excessively about personal and interpersonal issues.                                                                     |
+
+
 
 
 ``` r
-best$plot_circle
+mid$plot_circle
 ```
 
-![plot of chunk circle](figures/b5_item_scale_clusters-circle-1.png)
+![plot of chunk circle-21](figures/b5_item_scale_clusters-circle-21-1.png)
 
 
 ``` r
-best$plot_iclust
+mid$plot_iclust
 ```
 
-![plot of chunk iclust](figures/b5_item_scale_clusters-iclust-1.png)
+![plot of chunk iclust-21](figures/b5_item_scale_clusters-iclust-21-1.png)
 
 
 ``` r
-best$plot_heatmap
+mid$plot_heatmap
 ```
 
-![plot of chunk heatmap](figures/b5_item_scale_clusters-heatmap-1.png)
+![plot of chunk heatmap-21](figures/b5_item_scale_clusters-heatmap-21-1.png)
 
 
 ``` r
-best$plot_alluvial
+mid$plot_alluvial
 ```
 
-![plot of chunk alluvial](figures/b5_item_scale_clusters-alluvial-1.png)
+![plot of chunk alluvial-21](figures/b5_item_scale_clusters-alluvial-21-1.png)
 
 #### The solution with 48 clusters
 
 
 ``` r
-fine$clusters %>% select(cluster, label, n_scales, n_items, scales)
-#> # A tibble: 48 × 5
-#>    cluster label                               n_scales n_items scales                    
-#>      <int> <chr>                                  <int>   <int> <chr>                     
-#>  1       1 Interpersonal Warmth                       1      10 Interpersonal Warmth      
-#>  2       2 Interpersonal Sensitivity                  1      14 Interpersonal Sensitivity 
-#>  3       3 Conscientiousness                          1       4 Conscientiousness         
-#>  4       4 Social Assertiveness                       2      23 Extraverted Assertiveness…
-#>  5       5 Classroom Engagement                       1       7 Classroom Engagement      
-#>  6       6 Preference for Clarity                     1       4 Preference for Clarity    
-#>  7       7 Social Reserve                             1       8 Social Reserve            
-#>  8       8 Practical Thinking                         1       8 Practical Thinking        
-#>  9       9 Interpersonal Trust and Forgiveness        2      25 Interpersonal Forgiveness…
-#> 10      10 Respect for Authority                      1       6 Respect for Authority     
-#> # ℹ 38 more rows
-fine$clusters %>% filter(n_scales > 1) %>% select(label, definition)
-#> # A tibble: 17 × 2
-#>    label                                definition                                        
-#>    <chr>                                <chr>                                             
-#>  1 Social Assertiveness                 Exhibits leadership qualities, confidently influe…
-#>  2 Interpersonal Trust and Forgiveness  Confidence in others' honesty and intentions, wil…
-#>  3 Social Engagement Preference         Inclination toward enjoying social interactions, …
-#>  4 Empathy and Altruism                 Experiencing concern and sympathy for others' fee…
-#>  5 Social Influence and Manipulation    Ability to engage others through charm, persuasio…
-#>  6 Artistic Appreciation and Creativity Engagement with and valuing of art, beauty, and c…
-#>  7 Intellectual Curiosity 1             Engagement with abstract concepts, originality in…
-#>  8 Emotional Well-Being                 Experiences of positive emotions such as happines…
-#>  9 Positive Outlook                     Maintains optimism and a hopeful perspective thro…
-#> 10 Orderliness and Organization         Maintaining neatness, tidiness, and systematic ar…
-#> 11 Task Completion and Reliability      Consistently executing plans and duties efficient…
-#> 12 Academic Diligence                   Consistent engagement in study activities charact…
-#> 13 Emotional Stability                  Maintains calmness and composure under stress, co…
-#> 14 Social Confidence                    Comfort and ease in social interactions, includin…
-#> 15 Excessive Worry                      Persistent and intense concerns about various sit…
-#> 16 Reflective Understanding             Engagement in deep thinking about oneself and oth…
-#> 17 Sensation Seeking                    Engaging in bold, risky, and thrilling activities…
+fine$clusters %>% select(cluster, label, n_scales, n_items, definition) %>% knitr::kable()
 ```
+
+
+
+| cluster|label                          | n_scales| n_items|definition                                                                                                                                                                                                                                                                                                               |
+|-------:|:------------------------------|--------:|-------:|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+|       1|Self-Importance Beliefs        |        1|      18|Beliefs about one's superiority, special qualities, and deservingness of preferential treatment compared to others, including perceptions of being better, more important, or more capable than most people, as well as feelings about fairness and comparisons with others' talents and happiness.                      |
+|       2|Respect and Tradition          |        2|      22|Valuing respect for others and authority, adherence to rules and traditions, belief in universal purpose and justice, acceptance of diverse beliefs, and commitment to equality and respectful treatment of all individuals.                                                                                             |
+|       3|Empathy and Compassion         |        2|      27|Experiencing and understanding others' emotions, feeling sympathy for their suffering, and being emotionally affected by their misfortunes. It involves caring about others' feelings, recognizing when they are upset, and valuing interpersonal emotional connections.                                                 |
+|       4|Non-Imposiveness               |        1|       4|Respecting others' autonomy by refraining from exerting pressure, imposing personal desires, or showing preferential treatment, thereby maintaining impartial and non-intrusive interactions.                                                                                                                            |
+|       5|Altruistic Compassion          |        2|      25|A caring and forgiving attitude characterized by kindness, politeness, and a willingness to help others selflessly, even at personal cost. It includes sensitivity to others' needs, expressing gratitude, and maintaining harmonious relationships through empathy and generosity.                                      |
+|       6|Support for Harsh Punishment   |        1|       6|Endorsement of strict and severe penalties for wrongdoing, including physical discipline for children, harsh legal consequences for criminals, and capital punishment for serious offenses, emphasizing retribution and deterrence through tough measures.                                                               |
+|       7|Aggressive Assertiveness       |        1|       4|Willingness to use threats, violence, or revenge to achieve personal goals, prioritizing outcomes over fairness or peaceful resolution.                                                                                                                                                                                  |
+|       8|Aggressive Provocation         |        2|      15|Engaging in behaviors that intentionally provoke conflict, insult, or anger in others, including starting arguments, mocking, teasing, and enjoying confrontations or fights, often accompanied by quick judgment and showing off.                                                                                       |
+|       9|Honesty and Truthfulness       |        1|       5|Valuing truthfulness and integrity in communication, disliking deception, avoiding lying, and recognizing both personal tendencies to lie and experiences of being lied to by others.                                                                                                                                    |
+|      10|Interpersonal Trust            |        2|      27|Confidence in the honesty, reliability, and good intentions of others, including willingness to believe in their truthfulness, keep secrets, forgive betrayals, and rely on them to care for personal belongings and interests.                                                                                          |
+|      11|Task Initiation                |        1|       4|Ability to begin tasks promptly and independently without requiring external motivation or encouragement.                                                                                                                                                                                                                |
+|      12|Task Completion                |        4|      65|Consistently initiating, planning, and executing tasks with persistence and discipline to achieve high-quality results, meeting deadlines, and fulfilling commitments despite obstacles or challenges.                                                                                                                   |
+|      13|Perfectionism                  |        1|       6|A strong focus on achieving flawless results by attending to every detail, persistently correcting errors, and ensuring that all aspects meet high standards without tolerating mistakes or imperfections.                                                                                                               |
+|      14|Orderliness and Organization   |        1|      23|Maintaining neatness and tidiness by systematically arranging belongings and work materials, ensuring things are kept in their proper places, and effectively managing multiple tasks to avoid disorder and mess.                                                                                                        |
+|      15|Emotional Reactivity           |        2|      22|The intensity and frequency of experiencing strong emotions such as excitement, anxiety, irritation, and sadness, as well as the tendency to become easily upset or lose composure in response to events or interactions.                                                                                                |
+|      16|Emotional Stability            |        3|      43|Ability to maintain calmness and control over emotions, avoiding frequent mood swings, irritability, and anxiety. It involves handling stress and difficult situations with composure, resisting anger and nervousness, and quickly recovering from emotional disturbances.                                              |
+|      17|Classroom Engagement           |        1|       8|Active involvement in classroom interactions, including paying attention to peers, asking questions, seeking help from teachers, and expressing understanding or confusion during lessons, while overcoming hesitation or embarrassment to participate.                                                                  |
+|      18|Cognitive Processing Speed     |        1|       3|Ability to rapidly comprehend information and generate thoughts, reflecting swift mental operations and efficient cognitive functioning.                                                                                                                                                                                 |
+|      19|Emotional Resilience           |        2|      14|Ability to maintain confidence and composure in challenging or stressful situations, effectively manage emotions, recover quickly from setbacks or embarrassment, resist temptations, and persist in the face of difficulties or fear.                                                                                   |
+|      20|Assertive Leadership           |        3|      30|Exhibits confidence and dominance by taking initiative, expressing opinions openly, and leading others. Demonstrates decisiveness and boldness in social and group situations, actively influencing and guiding collective actions while balancing impulsivity and responsibility.                                       |
+|      21|Reliability and Loyalty        |        1|       8|Consistent dependability and trustworthiness in various situations, including crises, demonstrated through steady behavior, competence, and strong loyalty to others.                                                                                                                                                    |
+|      22|Social Warmth and Influence    |        3|      42|Ability to engage comfortably and confidently with others, forming friendships easily, influencing and captivating people, sharing thoughts and feelings appropriately, and creating a warm, approachable presence that makes others feel at ease and valued.                                                            |
+|      23|Artistic Appreciation          |        2|      20|Recognition and enjoyment of art, beauty, and aesthetic experiences in various forms such as literature, music, nature, and architecture, including an interest in artistic activities and the ability to perceive subtle patterns and beauty that others might overlook.                                                |
+|      24|Artistic Absorption            |        1|      13|Experiencing intense emotional and cognitive engagement with artistic and imaginative experiences, including music, visual art, performances, and daydreams, to the extent of losing awareness of the surrounding environment and deeply feeling the emotions portrayed.                                                 |
+|      25|Focused Attention              |        1|      19|Sustained mental engagement with tasks or stimuli, characterized by the ability to concentrate on details, maintain goal-directed behavior, and resist distractions from internal or external sources.                                                                                                                   |
+|      26|Creative Imagination           |        2|      27|Ability to generate original ideas, think in unconventional and unusual ways, and produce artistic or inventive outputs. This includes having a vivid imagination, formulating clear ideas, and enjoying creative activities such as writing or creating new things.                                                     |
+|      27|Intellectual Curiosity         |        2|      24|Engagement with diverse topics and abstract ideas, enjoyment of complex problem-solving, and a passion for continuous learning and understanding how things work across various domains and cultures.                                                                                                                    |
+|      28|Thrill Seeking                 |        1|       3|Engagement in activities that involve excitement, danger, or fear, motivated by the enjoyment of intense and stimulating experiences.                                                                                                                                                                                    |
+|      29|Thrill Seeking 1               |        1|       5|Engagement in activities that provide intense excitement and adrenaline rushes, often involving physical risk or high speeds, reflecting a preference for adventurous and vigorous experiences.                                                                                                                          |
+|      30|Energetic Activity             |        1|       5|Experiencing high levels of physical energy and constant engagement in activities, characterized by being busy, active, and continuously on the move throughout the day.                                                                                                                                                 |
+|      31|Playful Enjoyment              |        1|      10|Experiencing frequent joy and amusement, expressing enthusiasm and humor, engaging actively in fun activities, and maintaining a lighthearted attitude even in challenging situations.                                                                                                                                   |
+|      32|Positive Emotional Well-being  |        2|      20|Experiencing frequent happiness, optimism, gratitude, and appreciation for life, maintaining a cheerful and hopeful outlook even during setbacks, and sustaining emotional resilience and faith through challenging times.                                                                                               |
+|      33|Emotional Decision Orientation |        1|       6|Prioritizing emotions and feelings over logic and facts when planning life and making important decisions, relying on inspiration and heart rather than analytical reasoning.                                                                                                                                            |
+|      34|Decisiveness                   |        1|       7|Ability to make choices promptly and confidently without undue delay or prolonged hesitation, including ease in selecting options in everyday situations and moving on without excessive second-guessing or rumination.                                                                                                  |
+|      35|Cognitive Rigidity             |        1|       6|Strong resistance to accepting differing perspectives and difficulty compromising when convinced of one's own correctness. A marked inflexibility in thought and communication, especially in ambiguous situations lacking clear right or wrong answers.                                                                 |
+|      36|Intellectual Curiosity 1       |        1|       6|Engagement with abstract concepts, theoretical discussions, and speculative thinking, along with an eagerness to explore and understand diverse cultures, ideas, and mechanisms behind how things function.                                                                                                              |
+|      37|Openness to Ideas              |        1|       8|Engagement with complex, intellectual, and philosophical topics, including openness to spiritual beliefs and discussions. It reflects willingness to explore challenging reading material and participate in meaningful conversations rather than avoiding them.                                                         |
+|      38|Openness to Novelty            |        1|       4|Willingness to embrace new experiences, changes, and unfamiliar situations, including trying new foods and adapting to unclear expectations without discomfort.                                                                                                                                                          |
+|      39|Risk Aversion                  |        1|      11|Prioritizing safety and security by avoiding risky or dangerous situations, preferring clear and well-defined tasks, and consistently adhering to ethical and cautious behavior to minimize potential harm or loss.                                                                                                      |
+|      40|Fear of Loneliness             |        1|       4|Experiencing intense discomfort and anxiety at the prospect of being alone, accompanied by a strong preference for companionship even in unfavorable relationships, and a deep dread of lacking close emotional connections.                                                                                             |
+|      41|Desire for Attention           |        1|       6|Seeking and enjoying being the focus of others' attention and standing out in social situations, contrasted with discomfort or avoidance of being noticed or in the spotlight.                                                                                                                                           |
+|      42|Social Interaction Preference  |        2|      19|Enjoyment and comfort derived from engaging with others through conversation and group activities, contrasted with a preference for solitude and working independently without interruptions.                                                                                                                            |
+|      43|Depressive Mood                |        1|       7|Experiencing persistent sadness, feelings of hopelessness, and emotional overwhelm, including episodes of intense anger and a general sense of being mentally burdened by life's events.                                                                                                                                 |
+|      44|Envy                           |        1|       5|Experiencing persistent feelings of resentment and frustration triggered by others' success or advantages, accompanied by a desire for what others possess and emotional distress over perceived personal shortcomings.                                                                                                  |
+|      45|Excessive Worry                |        2|      21|Persistent and intense concerns about various aspects of life, including fear of negative outcomes, social embarrassment, and future uncertainties. This includes frequent doubts, sensitivity to potential mistakes, seeking reassurance, and difficulty managing anxiety related to both personal and external events. |
+|      46|Negative Rumination            |        1|       5|Intense and persistent focus on past events, especially negative experiences and mistakes, accompanied by vivid recollections and difficulty disengaging from negative thoughts.                                                                                                                                         |
+|      47|Self and Other Criticism       |        1|      11|A pattern of frequently identifying and expressing faults in oneself and others, reacting intensely to criticism, and maintaining a harsh, judgmental attitude toward personal and external shortcomings.                                                                                                                |
+|      48|Reflective Understanding       |        1|      15|Engagement in thoughtful examination of oneself and others, including analyzing feelings, motives, and behaviors to gain deeper insight into personal and interpersonal dynamics.                                                                                                                                        |
+
+
 
 
 ``` r
@@ -393,20 +568,20 @@ fine$plot_alluvial
 
 ![plot of chunk alluvial-48](figures/b5_item_scale_clusters-alluvial-48-1.png)
 
-A coarse solution with five clusters, compared with the Big Five domains of the items:
+A coarse solution: with five clusters the map recovers the Big Five domains.
 
 
 ``` r
 five <- scale_cluster_solution(sc, k = 5, by = "domain")
 five$clusters %>% select(cluster, label, n_scales, n_items)
 #> # A tibble: 5 × 4
-#>   cluster label                                n_scales n_items
-#>     <int> <chr>                                   <int>   <int>
-#> 1       1 Social Assertiveness and Cooperation        9      78
-#> 2       2 Empathy and Altruism                       17     174
-#> 3       3 Openness and Positivity                    14     135
-#> 4       4 Task Completion and Organization            8      96
-#> 5       5 Emotional Stability                        22     225
+#>   cluster label                            n_scales n_items
+#>     <int> <chr>                               <int>   <int>
+#> 1       1 Interpersonal Compassion               15     153
+#> 2       2 Task Completion and Organization        7      98
+#> 3       3 Emotional Stability                    16     170
+#> 4       4 Creative Imagination                   14     146
+#> 5       5 Reflective Anxiety                     18     141
 five$plot_heatmap
 ```
 
@@ -414,34 +589,42 @@ five$plot_heatmap
 
 ## Save results
 
+All objects to an `.RData` file (reload them with `load()`, without calling the APIs), tables to Excel and figures to PNG:
+
 
 ``` r
 out_dir <- "results"
 dir.create(out_dir, showWarnings = FALSE)
+save(items, item_emb, item_cos, item_sol, scales, sc, mid, fine, five,
+     file = file.path(out_dir, "b5_item_scale_clusters.RData"))
+
 writexl::write_xlsx(
   list(fallacies_by_k = sc$fallacies,
        clusters_by_k  = sc$clusters,
        solutions_by_k = sc$solutions,
        item_clusters  = scales,
-       best_clusters  = best$clusters,
-       best_items     = best$items,
-       fine_clusters  = fine$clusters,
-       fine_items     = fine$items,
+       clusters_21    = mid$clusters,
+       items_21       = mid$items,
+       clusters_48    = fine$clusters,
+       items_48       = fine$items,
        tree_nodes     = sc$tree_nodes),
   file.path(out_dir, "b5_item_scale_clusters.xlsx")
 )
 ggsave(file.path(out_dir, "fallacies_by_k.png"), plot_fallacies_by_k(sc),
        width = 9, height = 5, bg = "white")
-htmlwidgets::saveWidget(plot_scale_tree(sc, mark_k = c(k_best, k_fine)),
+htmlwidgets::saveWidget(plot_scale_tree(sc, mark_k = c(k_mid, k_fine)),
                         file.path(out_dir, "scale_tree.html"))
-ggsave(file.path(out_dir, "circle.png"), best$plot_circle, width = 12, height = 12, bg = "white")
-ggsave(file.path(out_dir, "circle_48.png"), fine$plot_circle, width = 12, height = 12, bg = "white")
-ggsave(file.path(out_dir, "iclust.png"), best$plot_iclust, width = 12, height = 17, bg = "white")
-ggsave(file.path(out_dir, "iclust_48.png"), fine$plot_iclust, width = 9, height = 11, bg = "white")
-ggsave(file.path(out_dir, "heatmap.png"), best$plot_heatmap, width = 9, height = 15, bg = "white")
-ggsave(file.path(out_dir, "alluvial.png"), best$plot_alluvial, width = 11, height = 9, bg = "white")
-ggsave(file.path(out_dir, "heatmap_48.png"), fine$plot_heatmap, width = 12, height = 15, bg = "white")
-ggsave(file.path(out_dir, "alluvial_48.png"), fine$plot_alluvial, width = 11, height = 9, bg = "white")
+for (s in list(list(sol = mid, k = k_mid, ih = 17, hw = 10),
+               list(sol = fine, k = k_fine, ih = 13, hw = 12))) {
+  ggsave(file.path(out_dir, paste0("circle_", s$k, ".png")), s$sol$plot_circle,
+         width = 12, height = 12, bg = "white")
+  ggsave(file.path(out_dir, paste0("iclust_", s$k, ".png")), s$sol$plot_iclust,
+         width = 12, height = s$ih, bg = "white")
+  ggsave(file.path(out_dir, paste0("heatmap_", s$k, ".png")), s$sol$plot_heatmap,
+         width = s$hw, height = 15, bg = "white")
+  ggsave(file.path(out_dir, paste0("alluvial_", s$k, ".png")), s$sol$plot_alluvial,
+         width = 11, height = 9, bg = "white")
+}
 ```
 
 ## References

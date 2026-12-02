@@ -1,0 +1,516 @@
+---
+title: "Item and scale clustering: how the pipeline works"
+subtitle: "Concepts, functions, arguments and outputs, step by step"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+vignette: >
+  %\VignetteIndexEntry{Item and scale clustering: how the pipeline works}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+<!-- Edit prototype/b5_item_scale_clusters_explained.qmd and copy it here. The
+     code is shown, not run. -->
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(eval = FALSE, collapse = TRUE, comment = "#>")
+```
+
+This document explains the pipeline used in the tutorial `vignette("b5_item_scale_clusters")`: what each step does, why, which function does it, what its arguments mean and what it returns. The code is shown but not run.
+
+The numbers come from a run on 898 Big Five items from five tests (OpenAI `text-embedding-3-small` embeddings, `gpt-4.1-mini` for the labels, 70 item clusters). That item set includes 190 items that are not distributed with the package, so the tutorial, which uses the 708 public items in `b5_items`, gives similar but not identical numbers. All the items quoted here are public.
+
+All functions are in `R/item_scale_clusters.R`, except `llm_label_items()` (in `R/llm_labels.R`) and the general helpers (`cosine_matrix()`, `get_scale_embeddings()`, `jingle_jangle_thresholds()`).
+
+# 1. The idea
+
+## The problem
+
+A taxonomy of psychological constructs is a grouping of items under names. A good taxonomy has two properties at once:
+
+-   items that say the same thing are grouped together, or at least carry names that mean the same thing;
+-   items that say different things carry names that mean different things.
+
+Breaking the first gives a **jangle**: similar content under different names. Breaking the second gives a **jingle**: different content under the same (or similar) names. Wulff & Mata (2025) count these two fallacies over pairs of scales; this pipeline counts them over **pairs of items**.
+
+## Why items are the unit of scoring
+
+The comparison of the PD-map pipelines showed why the scoring must happen at item level. When two taxonomies group different units (author scales versus BERTopic topics), one of them has to be translated onto the other's units before both can be scored. That translation loses information, and the taxonomy whose units were used as the reference pays nothing and wins (as found in a comparison of pipelines on personality-disorder items).
+
+The items are the one level where **no translation is needed**: every item belongs to exactly one scale, and every scale to exactly one cluster, in every solution. An item simply inherits the cluster of its scale. Scoring every pair of items therefore compares all solutions on exactly the same objects, with nothing approximated.
+
+## The two phases
+
+| phase | what is grouped | how | result |
+|---|---|---|---|
+| **A. Item clusters** | items | reduce the item embeddings, cluster them | small, homogeneous groups of items (here 70), each named by the LLM. These are the **scales** of phase B |
+| **B. Scale clusters** | the scales of phase A | cluster the scales for every number of clusters `k`, name every cluster, count fallacies over item pairs | a curve of fallacies by `k`, and every solution with its names |
+
+Phase B can also start from the authors' own scales instead of phase A: it only needs items, item embeddings, and scales with a label and a definition.
+
+## The steps and their functions
+
+| step | concept | function | output |
+|---|---|---|---|
+| 0 | harmonize the item wording (optional) | `harmonize_text()` | character vector of rewritten items |
+| 1 | embed the items | `get_embeddings()` | matrix, items × dimensions |
+| 2 | item-item content similarity | `cosine_matrix()` | matrix, items × items |
+| 3 | reduce and cluster the items | `item_clusters()` | table: item × `k` → cluster |
+| 4 | name each item cluster | `label_clusters()` → `llm_label_items()` | table: cluster → label, definition |
+| 5–8 | cluster the scales for every `k`, name the clusters, embed the names, count item-pair fallacies | `scale_clusters()` (uses `count_item_fallacies()`) | list of tables: fallacies, solutions, clusters and merges for every `k` |
+| 8 | read the curve | `plot_fallacies_by_k()` | ggplot |
+| 9 | extract one solution, with tables and figures | `scale_cluster_solution()`, `plot_scale_tree()` | list of tables and ggplots; interactive plotly tree |
+
+# 2. Phase A: item clusters
+
+## Step 0. Harmonize the item wording: `harmonize_text()`
+
+Embedding models register wording as well as meaning. Two things inflate item-item similarity without any psychological reason:
+
+-   **shared sentence frames.** "Tends to be quiet." and "Tends to feel depressed, blue." (BFI-2) are close partly because of "Tends to";
+-   **instrument format.** Instruments write items differently: adjectives ("Talkative"), fragments without a subject ("Make friends easily"), third-person stems ("Is outgoing, sociable", from "I am someone who…"), full first-person sentences. Items of one instrument share its format, so they are closer to each other than to items of other instruments, whatever their content.
+
+Both effects reach the item clusters (phase A) and the content side of every fallacy count (phase B). This step removes them before the items are embedded: an LLM rewrites every item in one form, keeping its meaning.
+
+```{r}
+items$item_text <- harmonize_text(items$item_en_text, type = "item",
+                                  provider = "openai", model = "gpt-4.1-mini",
+                                  chat_args = list(params = ellmer::params(temperature = 0)),
+                                  cache_dir = "emb_cache/harmonize_items_gpt-4.1-mini")
+```
+
+| argument | what it does | default |
+|---|---|---|
+| `text` | items or definitions | — |
+| `type` | `"item"` or `"definition"`: selects the template and the rules of the prompt | `"item"` |
+| `template` | the target form | `item_template()` or `definition_template()` |
+| `context` | optional text shown with each item or definition, e.g. the scale label of a short definition. Leave it `NULL` for items: a scale label would pull the item toward the scale's content | `NULL` |
+| `provider`, `model`, `chat_args` | the LLM, as in `label_clusters()` | `"openai"`, `"gpt-4.1-mini"`, none |
+| `cache_dir` | folder where each answer is saved | `NULL` |
+| `max_retries`, `verbose` | attempts per text; print progress | `3`, `TRUE` |
+
+**Output:** a character vector of the rewritten texts, with the same length, order and names as `text`, so it can be added as a new column next to the original (the tutorial keeps both, `item_original` and `item_text`). `item_template()` and `definition_template()` return the template text, a single character string; print it with `cat()` to read it, or edit it and pass it as `template`.
+
+**The template** (`item_template()`): one sentence, first person singular, present tense, usually starting with "I"; a plain statement (no questions, adjective lists or fragments); everyday words; about as long as the original.
+
+**The rules of the prompt.** The prompt tells the LLM that the items come from a self-report questionnaire of psychological characteristics, rated by how well they describe the respondent, and that all items will be rewritten in the same form so that they differ only in content. Then:
+
+| rule | example |
+|---|---|
+| keep the meaning: the same thought, feeling or behaviour, situation, intensity and frequency; a respondent should give the same answer | |
+| keep the direction; never reverse an item | "Rarely get irritated" → "I rarely get irritated." |
+| remove stems and hedges that carry no content | "Tends to be lazy" → "I am lazy." |
+| keep wording that is content: preferences, beliefs, abilities, qualifiers | "I like to visit new places" stays |
+| turn adjectives, fragments and third-person stems into a first-person sentence | "Is outgoing, sociable" → "I am outgoing and sociable." |
+| turn general statements into the person's own view | "Some current fashions are not appropriate for the workplace" → "I believe some current fashions are not appropriate for the workplace." |
+| keep who does what to whom | "People don't make me lose my head easily" → "Other people do not easily make me lose my head." |
+| add nothing, drop nothing, do not name the trait | |
+
+Two design choices matter. **Each item is sent on its own**: in a batch, the LLM could make items more alike in content, not just in form. **"I like to" is kept**: liking to do something is not the same as doing it, so the frame is part of the content, although it also adds shared wording (the jangle example in step 8 is a pair of "I like to" items).
+
+With `type = "definition"` the same function rewrites definitions with `definition_template()` (individual differences in…, people high on it…, people low on it…); `harmonize_definitions()` is a shortcut for it. In this pipeline the definitions of phase B are written by the LLM with one prompt, so they already share one form and need no harmonizing; harmonizing definitions matters when they come from different authors.
+
+The LLM is not perfectly consistent (one of the five BFI-2 "Tends to…" items kept its "I tend to"), so read a sample of the rewritten items before using them. The tutorial lists examples by instrument.
+
+**What it changed in the tutorial data** (898 items, `gpt-4.1-mini`, `text-embedding-3-small`):
+
+| | original wording | harmonized |
+|---|---|---|
+| items rewritten | | 535 of 898 (all of B5 aspects and BFI-2, 155 of 162 SENNA, 185 of 386 FacetMap) |
+| mean cosine, pairs from the same instrument | .256 | .268 |
+| mean cosine, pairs from different instruments | .224 | .270 |
+| instrument gap | .032 | −.002 |
+| 25th / 75th percentile of all pairs | .170 / .288 | .211 / .317 |
+| "Tends to be quiet." vs "Tends to feel depressed, blue." | .517 | .291 ("I am quiet." / "I feel depressed and blue.") |
+| fewest fallacies below the input (70) | k = 8 | k = 68 |
+
+The instrument gap disappears: after harmonizing, two items are no closer because they come from the same test. All similarities rise a little, because every item now starts with "I"; this does not matter for the fallacy counts, whose cutoffs are percentiles of the same similarities.
+
+The fallacy curve changes too. With harmonized items the input taxonomy has the fewest fallacies (23,236, against 26,820 with the original wording), and the nearest solutions below it are almost as good; the curve rises as clusters merge, with a second low point at k = 21 (25,100). The coarse minimum of the original wording (k = 8) is gone. This is not a controlled comparison: the item clusters of phase A were also rebuilt from the new embeddings, so the two curves differ in their building blocks as well as in their wording. **The worked examples and numbers in the rest of this document come from the run on the original wording.**
+
+## Step 1. Item embeddings
+
+Each item text becomes a vector (1,536 dimensions with `text-embedding-3-small`, 768 with `mpnet-personality`). Everything downstream uses these vectors, and **the same embedding model must be used for items and for definitions**, because phase B compares their geometry.
+
+```{r}
+item_emb <- get_embeddings(items$item_en_text, provider = "openai",
+                           model = "text-embedding-3-small")
+rownames(item_emb) <- items$item_id
+```
+
+**Output:** a numeric matrix with one row per text and one column per dimension, in the order of the input. Setting its row names to the item ids lets the later functions match embeddings and items.
+
+The tutorial caches the embeddings in `emb_cache/`, so they are computed once.
+
+## Step 2. Item-item cosine similarity
+
+```{r}
+item_cos <- cosine_matrix(item_emb)     # 898 x 898
+```
+
+**Output:** a symmetric items × items matrix of cosine similarities, with 1 on the diagonal and the item ids as row and column names.
+
+This matrix is the **content side** of the whole analysis. It has two jobs, both in phase B: it supplies the content cutoffs (its 25th and 75th percentiles) and the content similarity of each of the 402,753 item pairs when they are scored.
+
+Individual items agree much less than whole scales do, so this distribution sits low: here the 25th and 75th percentiles are .170 and .288. That is why the cutoffs are computed from this distribution rather than borrowed from a scale-level analysis.
+
+## Step 3. Reduce and cluster the items: `item_clusters()`
+
+```{r}
+item_sol <- item_clusters(item_emb, k = 20:80, n_dims = 5)
+```
+
+This follows the BERTopic recipe (Grootendorst, 2022). Clustering directly in 1,536 dimensions works poorly: distances become alike in high dimensions. So the embeddings are first reduced with **UMAP** to a few dimensions that keep the local neighbourhood structure (which items are close to which), and the items are clustered there.
+
+What the function does:
+
+1.  **UMAP** with cosine distance (the natural distance for text embeddings), `min_dist = .01` (lets similar items pack tightly, which helps clustering) and a fixed `seed`, so the reduction is reproducible.
+2.  **Clustering** of the reduced coordinates:
+    -   `method = "hclust"` (default): Ward hierarchical clustering, cut at every value of `k`. One tree gives all solutions, and they are nested.
+    -   `method = "hdbscan"`: density-based clustering (needs the `dbscan` package). It finds the number of clusters itself and ignores `k`. Items it calls noise are assigned to the nearest cluster centre, so every item ends up in a cluster.
+
+| argument | meaning | default |
+|---|---|---|
+| `item_emb` | item embedding matrix; row names are the item ids | — |
+| `k` | numbers of clusters to extract (hclust only) | `20:60` |
+| `n_dims` | number of UMAP dimensions; 4 to 10 is the usual range | `5` |
+| `method` | `"hclust"` or `"hdbscan"` | `"hclust"` |
+| `min_size` | minimum cluster size (hdbscan only) | `5` |
+| `n_neighbors` | UMAP neighbourhood size: smaller values keep finer local structure | `15` |
+| `seed` | random seed for UMAP | `42` |
+
+**Output:** a long table (tibble) with one row per item and solution: `item_id`, `k` and `cluster` (an integer from 1 to `k`). With `k = 20:80` and 898 items it has 54,778 rows. Pick one solution with `filter(k == 70)`. The UMAP coordinates are in `attr(x, "coords")`, a matrix of items × `n_dims` (columns `dim1`, `dim2`, ...), useful for plotting the items.
+
+### Choosing the number of item clusters
+
+The item clusters are the building blocks of phase B, so they should be small and homogeneous: phase B can merge them but never split them. The tutorial uses 70 (about 13 items each), the number of FacetMap facets.
+
+This choice matters. With 60 item clusters the fallacy curve of phase B had its fine-grained minimum at 48 clusters, below the 60 input clusters; with 70 it does not (section 3.6). Phase A sets the resolution at which phase B can work.
+
+## Step 4. Name each item cluster: `label_clusters()`
+
+```{r}
+scales <- label_clusters(items$item_en_text, items$scale_id, item_emb,
+                         provider = "openai", model = "gpt-4.1-mini",
+                         chat_args = list(params = ellmer::params(temperature = 0)),
+                         cache_dir = "emb_cache/clusters_openai_gpt-4.1-mini")
+```
+
+For each cluster, the items are sent to an LLM through the `ellmer` package, which returns a short **label** (2 to 4 words) and a **definition**. The definitions are the **label side** of phase B: their similarities are what the content similarities are compared against.
+
+What the function does:
+
+1.  Splits the items by cluster.
+2.  If a cluster has more than `max_items` items, sends only the `max_items` items closest to the cluster centroid (cosine of each item embedding with the mean embedding), which are its most representative ones. Without `item_emb`, the first `max_items` are sent.
+3.  Calls `llm_label_items()` once per cluster.
+
+The prompt (built by `embeddcv_label_prompt()`) asks for a label and definition of the construct the items measure, with these rules:
+
+-   base the label and definition only on the content of the items;
+-   some items are reverse-keyed; name the construct by its positive pole;
+-   12 to 60 words, more only if needed;
+-   do not open with generic phrases such as "Tendency to" (generic openings make all definitions look alike to the embedding model);
+-   do not repeat the label or mention the items.
+
+The answer is forced into a fixed structure (`ellmer::type_object`), so the model must return exactly one label and one definition per cluster. Each answer is cached in `cache_dir` under a hash of the prompt, provider, model and settings: the same prompt to the same model is never sent twice, and the tutorial re-renders without API calls.
+
+| argument | meaning | default |
+|---|---|---|
+| `item_text` | item texts | — |
+| `cluster` | cluster of each item | — |
+| `item_emb` | optional item embeddings, to pick the most central items of large clusters | `NULL` |
+| `max_items` | maximum number of items sent per cluster | `40` |
+| `provider` | `"openai"`, `"anthropic"`, `"google"` or `"deepseek"` | `"openai"` |
+| `model` | model name, e.g. `"gpt-4.1-mini"`, `"claude-sonnet-4-5"` | `"gpt-4.1-mini"` |
+| `chat_args` | extra arguments for the `ellmer` chat, e.g. `list(params = ellmer::params(temperature = 0))` for reproducible answers | `list()` |
+| `template` | optional definition template, e.g. `definition_template()` | `NULL` |
+| `cache_dir` | folder for cached answers | `NULL` |
+
+**Output:** a tibble with one row per cluster: `cluster` (the values of the `cluster` argument), `n_items`, `label` (2 to 4 words) and `definition`. Renaming `cluster` to `scale_id` gives the `scales` table of phase B.
+
+# 3. Phase B: scale clusters
+
+## The function: `scale_clusters()`
+
+```{r}
+sc <- scale_clusters(
+  items     = items %>% select(item_id, item_text = item_en_text, scale_id,
+                               test, domain, author_scale),
+  item_emb  = item_emb,
+  scales    = scales,          # scale_id, label, definition
+  embed_fun = embed,           # same embedding model as item_emb
+  k         = 2:70,
+  probs     = c(.25, .75),
+  cache_dir = cache_dir
+)
+```
+
+| argument | meaning | default |
+|---|---|---|
+| `items` | one row per item: `item_id`, `item_text`, `scale_id`; other columns are kept (used later for comparisons, e.g. `author_scale`) | — |
+| `item_emb` | item embeddings, row names = `item_id` | — |
+| `scales` | one row per scale: `scale_id`, `label`, `definition` | — |
+| `embed_fun` | function that embeds a character vector with the same model as `item_emb` | — |
+| `k` | numbers of clusters to score | `2` to number of scales |
+| `probs` | quantiles for the low and high cutoffs | `c(.25, .75)` |
+| `hclust_method` | agglomeration method of the scale clustering | `"ward.D2"` |
+| `max_items`, `provider`, `model`, `chat_args`, `template`, `cache_dir` | as in `label_clusters()`; `cache_dir` also caches the definition embeddings | |
+
+The function runs steps 5 to 8, explained below.
+
+## Step 5. Content and label sides
+
+**Content side.** Each scale's embedding is the mean of its item embeddings (`get_scale_embeddings()`), and `scale_cos` is the cosine between scale embeddings. **The clustering uses only this content similarity, never the label text.** The definitions enter later, only to name the clusters and to score them.
+
+**Label side.** The input definitions are embedded with `embed_fun`, and their cosine similarities give the label cutoffs (next section).
+
+## The ruler: what is held fixed
+
+The cutoffs are computed once and used for every `k`:
+
+```{r}
+thresholds <- jingle_jangle_thresholds(item_cos, cosine_matrix(def_emb), probs = c(.25, .75))
+```
+
+| cutoff | value | from |
+|---|---|---|
+| `scale_low` | .170 | 25th percentile of the item-item similarities |
+| `scale_high` | .288 | 75th percentile of the item-item similarities |
+| `label_low` | .279 | 25th percentile of the similarities between the 70 input definitions |
+| `label_high` | .416 | 75th percentile of the same |
+
+Only the upper triangle of each matrix is used (each pair once, no diagonal).
+
+This is the same logic as the PD-map benchmarks: freeze everything except the grouping, so that any difference between solutions is due to the grouping alone.
+
+| held identical for every `k` | allowed to vary |
+|---|---|
+| the 898 items and their 402,753 pairs | — |
+| `item_cos`, the content similarity of each pair | — |
+| the four cutoffs | — |
+| the scoring rule | — |
+| | **which scales are grouped together** |
+| | **the definition written for each cluster** |
+
+The second varying element is new compared with the Wulff & Mata relabeling, where cluster names come from a fixed pool of existing definitions (section 5). Here every cluster gets its own definition, written from its own items.
+
+## Step 6. Cluster the scales for every `k`
+
+The scales are clustered once, hierarchically (`hclust` on `1 - scale_cos`, Ward by default), and the tree is cut at every `k`. The solutions are therefore **nested**: going from `k` to `k - 1` merges exactly two clusters.
+
+Nesting has a practical payoff. A cluster that exists at several values of `k` (the same set of scales) is the same cluster, so it is named once. The whole grid needs at most (number of scales − 1) LLM calls: here 68 calls for 69 solutions.
+
+## Step 7. Name and embed every cluster
+
+-   A cluster with **one scale** keeps that scale's label and definition, with no LLM call.
+-   A cluster with **two or more scales** gets a new label and definition from the LLM, written from the items of all its scales (the `max_items` most central ones), with the same prompt as in phase A.
+-   The new definitions are embedded with `embed_fun`.
+
+At each `k`, the cosine between the definitions of the `k` clusters gives `label_cos`, a `k` × `k` matrix.
+
+## Step 8. Score every item pair: `count_item_fallacies()`
+
+### Push the grouping down to items
+
+Each item takes the cluster of its scale. It is one lookup, with nothing to decide and nothing lost.
+
+### The scoring rule
+
+For every pair of items (i, j):
+
+-   content similarity = `item_cos[i, j]`;
+-   label similarity = `label_cos[cluster(i), cluster(j)]`, the cosine between the definitions of the two items' clusters.
+
+-   **jingle**: content similarity < `scale_low` **and** label similarity > `label_high` (different content, similar names);
+-   **jangle**: content similarity > `scale_high` **and** label similarity < `label_low` (similar content, different names);
+-   otherwise the pair is **good**.
+
+| argument | meaning |
+|---|---|
+| `item_cos` | item-item cosine matrix |
+| `cluster` | for each item, the row of `label_cos` of its cluster |
+| `label_cos` | cosine matrix between the cluster definitions |
+| `thresholds` | the four cutoffs |
+
+**Output:** a one-row tibble: `n_pairs` (number of item pairs scored), `jingle`, `jangle`, `fallacy_sum` (their sum) and `per_1000` (fallacies per 1,000 item pairs). `scale_clusters()` calls it once per `k` and stacks the rows into `fallacies`.
+
+### Two items in the same cluster
+
+When both items are in the same cluster, the label similarity is the cosine of a definition with itself, which is 1. So a within-cluster pair **can never be a jangle**, and it is a **jingle whenever its content similarity is below `scale_low`**. This is why the two fallacies trade off as `k` changes:
+
+-   **fewer, larger clusters** put more dissimilar items under one name, so jingles rise and jangles disappear;
+-   **more, smaller clusters** split similar items across different names, so jangles rise.
+
+| k | within-cluster pairs | of which content < `scale_low` (jingles by construction) |
+|---|---|---|
+| 70 | 6,675 | 88 |
+| 48 | 13,424 | 379 |
+| 8 | 65,536 | 7,621 |
+
+### A jingle created by a merge
+
+> A: *"I examine my motives constantly."* (FacetMap, introspection)\
+> B: *"Create and write stories"* (SENNA, creative imagination)
+
+Content cosine = **.090**, below `scale_low` = .170: the items are about different things.
+
+| solution | cluster of A | cluster of B | label cos | verdict |
+|---|---|---|---|---|
+| k = 70 | Reflective Insight | Creativity | .385 | good |
+| k = 8 | Intellectual Curiosity | Intellectual Curiosity | 1 | **jingle** |
+
+At k = 70 the two names are related (.385) but not above `label_high` (.416). At k = 8 both items sit in one broad cluster of 10 scales and 126 items, so they share a name, and their dissimilar content makes the pair a jingle.
+
+### A jangle, and what resolves it
+
+> A: *"I like to do frightening things."* (FacetMap, sensation seeking)\
+> B: *"I like to plan ahead."* (FacetMap, planful)
+
+Content cosine = **.424**, above `scale_high` = .288.
+
+| solution | cluster of A | cluster of B | label cos | verdict |
+|---|---|---|---|---|
+| k = 70 | Unconventionality and Thrill-Seeking | Effective Time Management | .189 | **jangle** |
+| k = 21 | Creative Decision-Making | Creative Decision-Making | 1 | good |
+
+The pair is a jangle as long as the two items are in different clusters with unrelated names, and stops being one when they are merged. But this example also shows a limit of the content side: the two items are close mostly because they share a sentence frame ("I like to…"), not because thrill seeking and planning are the same construct. The embedding model registers wording as well as meaning.
+
+That is common. *"Tends to be quiet."* and *"Tends to feel depressed, blue."* (BFI-2) have content cosine .517, well above `scale_high`, mostly because of the shared "Tends to…"; after harmonizing (step 0) it is .291. And of the 5,677 jangles at k = 70 that ever get resolved by a merge, 4,514 are resolved only at k ≤ 5, when whole domains are merged. None of them is resolved by the merges from 70 down to 48, probably because the scales merged in that range already had similar definitions (both were written from similar items), so pairs across them were not jangles to begin with. Many item-level jangles are therefore wording effects that only a very coarse solution can absorb.
+
+### What the count does not measure
+
+The fallacy count never asks whether a cluster's name is **apt**, only whether co-named items are similar and differently named items are dissimilar. Two items in one cluster count as "good" if their content is similar, whatever the cluster is called. The quality of the names has to be judged separately: by reading them, or by the fit between each cluster and its definition.
+
+## Reading the curve: `plot_fallacies_by_k()`
+
+```{r}
+plot_fallacies_by_k(sc)                  # counts
+plot_fallacies_by_k(sc, per_1000 = TRUE) # per 1,000 item pairs
+```
+
+| argument | meaning | default |
+|---|---|---|
+| `x` | output of `scale_clusters()` | — |
+| `per_1000` | plot fallacies per 1,000 item pairs instead of counts | `FALSE` |
+
+**Output:** a ggplot with three lines (jingle, jangle and their sum) across `k`; add layers or themes to it, or save it with `ggsave()`. The dashed line is the input taxonomy (`k` = number of scales: every scale on its own, scored on the same ruler). The dotted line marks the `k` with the fewest fallacies below the input. `per_1000 = TRUE` plots rates instead of counts.
+
+| k | jingle | jangle | total |
+|---|---|---|---|
+| 8 (fewest) | 22,876 | 408 | 23,284 |
+| 48 | 18,776 | 13,062 | 31,838 |
+| 69 | 15,088 | 11,288 | 26,376 |
+| 70 (input) | 15,022 | 11,798 | 26,820 |
+
+How to read it:
+
+-   **At small `k` there are almost no jangles** (none at k = 2, 3, 5, 7; 408 at k = 8). The total there is a jingle count, so the minimum at k = 8 is not a balance between the two fallacies.
+-   **In the fine region the two trade off.** From 70 down to 48, jingles rise faster than jangles fall, so by this count the 70 input clusters are already close to the best fine-grained solution.
+-   **The result depends on phase A.** With 60 item clusters, the fine-grained minimum was at 48, below the input.
+
+The minimum of the total is a guide, not a verdict. Look at the two fallacies separately and choose a solution whose resolution fits the purpose: a coarse solution (here k = 5 recovers the Big Five domains) or a fine one.
+
+## What `scale_clusters()` returns
+
+**Output:** a list of class `scale_clusters`, with one tidy table for each level of the results. Filter any table by `k` to get one solution.
+
+| element | one row per | columns |
+|---|---|---|
+| `fallacies` | `k` | `n_pairs`, `jingle`, `jangle`, `fallacy_sum`, `per_1000` |
+| `solutions` | `k` × scale | `k`, `scale_id`, `cluster` |
+| `clusters` | `k` × cluster | `k`, `cluster`, `n_scales`, `n_items`, `label`, `definition` |
+| `tree_nodes` | merge of the tree | `node`, `child_1`, `child_2`, `n_scales`, `n_items`, `alpha`, `beta`, `cos_1`, `cos_2`, `label`, `definition` |
+| `thresholds` | — | the four cutoffs |
+| `items`, `scales`, `tree` | — | the inputs and the `hclust` tree |
+
+In `tree_nodes`, a negative child is an input scale (row of `scales`) and a positive child is an earlier merge. The other columns describe each merged cluster:
+
+-   **semantic alpha**, $\alpha = k\bar{c} / (1 + (k-1)\bar{c})$, with $k$ the number of items and $\bar{c}$ their mean item-item cosine (the Spearman-Brown formula, as in `semantic_validity()`). It measures how homogeneous the merged cluster is;
+-   **semantic beta**, $\beta = 4 \sum \cos(A, B) / \sum \cos(A \cup B)$: the split-half reliability between the two merged parts A and B, as ICLUST's beta (Revelle, 1979). A low beta flags a merge of heterogeneous content;
+-   `cos_1`, `cos_2`: cosine between each part's embedding and the merged cluster's embedding.
+
+With raw OpenAI cosines alpha is close to 1 everywhere (.87 and above in the tutorial), because raw cosines are high. Beta is the more informative of the two.
+
+# 4. Extracting a solution
+
+## `scale_cluster_solution()`
+
+```{r}
+mid  <- scale_cluster_solution(sc, k = 21, by = "author_scale")
+fine <- scale_cluster_solution(sc, k = 48, by = "author_scale")
+```
+
+The tutorial extracts two solutions: 21 clusters (a broad map, between the domains and the facets) and 48 clusters (a fine map).
+
+| argument | meaning | default |
+|---|---|---|
+| `x` | output of `scale_clusters()` | — |
+| `k` | number of clusters of the solution | — |
+| `by` | column of `items` to compare the clusters with, e.g. the authors' scales or the Big Five domain | `"scale_id"` |
+| `n_alluvial` | number of `by` groups shown in the alluvial plot | `12` |
+
+Clusters are renumbered in dendrogram order, so neighbouring clusters are similar.
+
+**Output:** a list with three tables and four ggplots. The ggplots can be printed, changed with ggplot2 layers, or saved with `ggsave()`:
+
+| element | what it is |
+|---|---|
+| `clusters` | one row per cluster: `label`, `definition`, `n_scales`, `n_items`, `scales` (the input scales it contains) |
+| `items` | every item with its input scale, `cluster` and `cluster_label` |
+| `fallacies` | the item-level fallacies of this solution |
+| `plot_circle` | input scales around a circle, each linked to its cluster inside (Wulff & Mata, 2025, Fig. 4C). Node and label size grow with the number of scales merged; scales left on their own are grey |
+| `plot_iclust` | ICLUST-style diagram (`psych::ICLUST`) of the merges below the solution: input scales are boxes, merged clusters are ellipses with label, α, β and number of items; arrows carry `cos_1`/`cos_2` |
+| `plot_heatmap` | contingency of `by` × clusters (number of items). Rows are ordered by their main cluster; a row spread over several columns is a `by` group the solution splits |
+| `plot_alluvial` | where the items of the most-split `by` groups end up |
+
+## `plot_scale_tree()`
+
+```{r}
+plot_scale_tree(sc, mark_k = c(21, 48))
+```
+
+An interactive (plotly) dendrogram of the whole scale tree. Input scales are on the left; each merge is a node at the `k` where it first appears, so moving right means fewer clusters.
+
+-   **Hover a scale** to read its label, definition and items.
+-   **Hover a merge** to read its label, definition, the range of `k` where it exists (e.g. "k = 22 to 15"), its size, alpha and beta.
+
+| argument | meaning | default |
+|---|---|---|
+| `k` | smallest number of clusters drawn | smallest `k` scored |
+| `mark_k` | values of `k` marked with a dotted line | `NULL` |
+| `colour_k` | solution whose clusters give the colours; merges below it are grey | smallest `mark_k` |
+| `show_text` | print each merge's label next to its node | `TRUE` |
+| `wrap`, `max_items` | width of the hover text, items listed per scale | `60`, `15` |
+| `height` | height of the widget in pixels | 16 px per scale |
+
+**Output:** a plotly htmlwidget. It shows in the RStudio viewer and in HTML documents, and `htmlwidgets::saveWidget(p, "scale_tree.html")` saves it as a standalone page.
+
+# 5. How this differs from the Wulff & Mata relabeling
+
+The package still includes the Wulff & Mata (2025) pipeline (`make_relabeling_clustering_solutions()`, `relabel_solution()`, `score_relabeling_solutions()`). The two differ in three ways.
+
+**Where the names come from.** In Wulff & Mata, each cluster is named by choosing one definition from a fixed pool of existing definitions (`relabel_solution()`). The fit of every cluster to every candidate definition is summed over its members,
+
+$$W_{k\ell} = \sum_{i \in C_k} \cos(i, \ell),$$
+
+and a maximum-weight bipartite matching gives each cluster one definition, using each definition at most once. The matching maximizes the total, so a cluster does not always get its favourite definition: it gives way when another cluster would lose more without it. Here, instead, the LLM writes a new definition for every merged cluster from its own items, so the names are as specific as the clusters.
+
+**What is scored.** Wulff & Mata count fallacies over pairs of scales. Here they are counted over pairs of items, which removes the translation problem described in section 1 and lets the authors' own taxonomy be scored on exactly the same pairs.
+
+**Which scales take part.** The earlier empirical-relabeling pipeline of this package (now removed) acted only on the pairs flagged as fallacies. Here every scale is clustered at every `k`, and the whole taxonomy is scored.
+
+# 6. Practical notes
+
+-   **Same embedding model throughout.** Items, scale definitions and LLM definitions must all be embedded with the same model; the cutoffs and similarities are only comparable within one model.
+-   **LLM cost.** Phase A makes one call per item cluster (70); phase B at most one per merge (68). With `cache_dir` set, every answer is stored and never requested again, and `temperature = 0` makes the answers repeatable.
+-   **Sentence form.** Item embeddings register wording as well as meaning (section 3, step 8): shared frames such as "I tend to be…" raise content similarity. Harmonizing the wording first (step 0, `harmonize_text()`) removes most of it; centering embeddings by test (`center_embeddings()`) or similarities (`center_similarity()`) is an alternative that needs no LLM, but it also removes real content differences between instruments.
+-   **Reverse-keyed items.** Scale embeddings average positively and reverse-keyed items, so a scale's embedding sits near the topic of its dimension, whichever pole it names. High similarity therefore means "same dimension", not "same pole".
+-   **Sensitivity to phase A.** The best `k` in phase B depends on the number of item clusters. Running phase B from several phase A solutions (e.g. 50, 60, 70, 80 item clusters) and comparing the curves shows how stable a choice is.
+
+# References
+
+-   Grootendorst, M. (2022). BERTopic: Neural topic modeling with a class-based TF-IDF procedure. *arXiv:2203.05794*.
+-   McInnes, L., Healy, J., & Melville, J. (2018). UMAP: Uniform manifold approximation and projection for dimension reduction. *arXiv:1802.03426*.
+-   Revelle, W. (1979). Hierarchical cluster analysis and the internal structure of tests. *Multivariate Behavioral Research, 14*(1), 57–74.
+-   Wulff, D. U., & Mata, R. (2025). Semantic embeddings reveal and address taxonomic incommensurability in psychological measurement. *Nature Human Behaviour, 9*(5), 944–954. https://doi.org/10.1038/s41562-024-02089-y

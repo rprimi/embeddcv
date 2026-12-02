@@ -34,6 +34,8 @@ Build a map of constructs from the items up, and choose its number of clusters b
 
 The best map is the one with the fewest fallacies.
 
+Each step, function, argument and output is explained in detail in `vignette("b5_item_scale_clusters_explained")`.
+
 ## Libraries and data
 
 ```{r}
@@ -50,6 +52,51 @@ items <- b5_items %>%
          author_scale = paste(test, domain, facet, sep = "_"))
 
 count(items, test)
+```
+
+## Preparation: harmonize the item wording
+
+Embedding models encode form as well as content. Items written in the same frame ("I tend to ...", "I am someone who ...") look alike even when their content differs, and items of the same instrument look alike because they share its format: adjectives ("Talkative"), fragments ("Make friends easily"), third-person stems ("Is outgoing, sociable") or first-person sentences. These similarities are not psychological, but they enter the item clusters and the fallacy counts.
+
+`harmonize_text()` asks an LLM to rewrite each item as one plain first-person statement in the present tense (`item_template()`), keeping its psychological meaning: the same behaviour, thought or feeling, situation, intensity and direction. It removes only wording without content (stems such as "I am someone who", hedges such as "I tend to") and keeps wording that is content ("I like to", "I believe that", "rarely", "easily"). Each item is sent on its own, so content cannot move from one item to another. The same function harmonizes definitions with `type = "definition"` (template `definition_template()`).
+
+```{r}
+#| label: llm-settings
+llm_provider <- "openai"
+llm_model    <- "gpt-4.1-mini"
+llm_args     <- list(params = ellmer::params(temperature = 0))
+```
+
+```{r}
+#| label: harmonize-items
+harmonize_items <- TRUE   # FALSE keeps the original wording
+
+cat(item_template())
+
+items <- items %>%
+  mutate(item_original = item_en_text,
+         item_text = if (harmonize_items) {
+           harmonize_text(item_en_text, type = "item",
+                          provider = llm_provider, model = llm_model,
+                          chat_args = llm_args,
+                          cache_dir = file.path("emb_cache",
+                                                paste0("harmonize_items_", llm_model)))
+         } else item_en_text)
+
+# how many items changed, by instrument
+items %>%
+  group_by(test) %>%
+  summarise(n = n(), changed = sum(item_text != item_original))
+
+# examples
+set.seed(1)
+items %>%
+  filter(item_text != item_original) %>%
+  group_by(test) %>%
+  slice_sample(n = 4) %>%
+  ungroup() %>%
+  select(test, item_original, item_text) %>%
+  knitr::kable()
 ```
 
 ## Phase A: item clusters
@@ -71,12 +118,13 @@ embed <- function(text) {
                             model = "text-embedding-3-small"))
 }
 
+suffix <- if (harmonize_items) "_harmonized" else ""
+
 # cached in emb_cache/
-emb_file <- file.path("emb_cache", paste0("b5_items_", emb_model, ".rds"))
-if (!file.exists(emb_file)) saveRDS(embed(items$item_en_text), emb_file)
+emb_file <- file.path("emb_cache", paste0("b5_items_", emb_model, suffix, ".rds"))
+if (!file.exists(emb_file)) saveRDS(embed(items$item_text), emb_file)
 item_emb <- as.matrix(readRDS(emb_file))
 rownames(item_emb) <- items$item_id
-
 ```
 
 ### 2. Item-item cosine similarities
@@ -89,6 +137,37 @@ item_cos <- cosine_matrix(item_emb)
 plot_similarity_distribution(item_cos, title = "Item-item similarities")
 ```
 
+What harmonizing changed. Pairs of items from the same instrument share its format, so before harmonizing they are more similar than pairs from different instruments, whatever their content. The table compares the mean cosine of the two kinds of pairs with the original and the harmonized wording (the original embeddings are cached in `emb_cache/`).
+
+```{r}
+#| label: harmonize-effect
+#| eval: !expr harmonize_items
+emb_orig_file <- file.path("emb_cache", paste0("b5_items_", emb_model, ".rds"))
+if (!file.exists(emb_orig_file)) saveRDS(embed(items$item_original), emb_orig_file)
+cos_orig <- cosine_matrix(as.matrix(readRDS(emb_orig_file)))
+
+ut <- upper.tri(item_cos)
+same_test <- outer(items$test, items$test, "==")[ut]
+pairs <- tibble(same_test, original = cos_orig[ut], harmonized = item_cos[ut])
+
+pairs %>%
+  pivot_longer(c(original, harmonized), names_to = "wording", values_to = "cos") %>%
+  group_by(wording) %>%
+  summarise(within_test = mean(cos[same_test]), between_tests = mean(cos[!same_test]),
+            gap = within_test - between_tests,
+            q25 = quantile(cos, .25), q75 = quantile(cos, .75))
+
+# item pairs whose similarity dropped most: shared wording, different content
+pair_idx <- which(ut, arr.ind = TRUE)
+pairs %>%
+  mutate(item_1 = items$item_original[pair_idx[, 1]],
+         item_2 = items$item_original[pair_idx[, 2]],
+         drop = original - harmonized) %>%
+  slice_max(drop, n = 8) %>%
+  select(item_1, item_2, original, harmonized) %>%
+  knitr::kable(digits = 2)
+```
+
 ### 3. Reduce and cluster the items
 
 `item_clusters()` reduces the embeddings to `n_dims` dimensions with UMAP and clusters the items on them (Ward), once for each number of clusters in `k`. The result has one row per item and solution. (`method = "hdbscan"` uses density clustering instead and finds the number of clusters itself.)
@@ -97,6 +176,7 @@ plot_similarity_distribution(item_cos, title = "Item-item similarities")
 #| label: item-clusters
 item_sol <- item_clusters(item_emb, k = 20:80, n_dims = 5)
 item_sol
+head(attr(item_sol, "coords"))
 ```
 
 Choose how fine the item clusters should be. They are the building blocks of phase B, so they should be small and homogeneous (here about 10 items each).
@@ -119,13 +199,10 @@ items %>% count(scale_id) %>% pull(n) %>% summary()
 
 ```{r}
 #| label: label-item-clusters
-llm_provider <- "openai"
-llm_model    <- "gpt-4.1-mini"
-llm_args     <- list(params = ellmer::params(temperature = 0))
-cache_dir    <- file.path("emb_cache", paste0("clusters_", emb_model, "_", llm_model))
+cache_dir <- file.path("emb_cache", paste0("clusters_", emb_model, "_", llm_model))
 
 scales <- label_clusters(
-  items$item_en_text, items$scale_id, item_emb,
+  items$item_text, items$scale_id, item_emb,
   provider = llm_provider, model = llm_model, chat_args = llm_args,
   cache_dir = cache_dir
 ) %>%
@@ -150,7 +227,7 @@ The ruler is the same for every `k`: the cutoffs are the 25th and 75th percentil
 ```{r}
 #| label: scale-clusters
 sc <- scale_clusters(
-  items     = items %>% select(item_id, item_text = item_en_text, scale_id,
+  items     = items %>% select(item_id, item_text, scale_id,
                                test, domain, author_scale),
   item_emb  = item_emb,
   scales    = scales,
@@ -164,7 +241,7 @@ sc <- scale_clusters(
 sc$thresholds
 ```
 
-Fallacies across `k`. The dashed line is the input taxonomy (the `r k_items` item clusters of phase A); the dotted line marks the solution with the fewest fallacies.
+Fallacies across `k`. The dashed line is the input taxonomy (the `r k_items` item clusters of phase A); the dotted line marks the solution with the fewest fallacies below it.
 
 ```{r}
 #| label: fallacies-by-k
@@ -182,27 +259,28 @@ The summary of all solutions is in three tidy tables: `sc$fallacies` (one row pe
 sc$clusters %>% filter(k == 5) %>% select(cluster, n_scales, n_items, label, definition)
 ```
 
-### 9. Extract one solution
+### 9. Extract solutions
 
 `scale_cluster_solution()` returns the clusters and the items of one solution, with its figures. `by` names another grouping of the items to compare the clusters with, here the authors' original scales.
 
-Two solutions are shown. With very few clusters there are almost no jangles (broad clusters rarely separate similar items), so the count there is jingles only; the solution with the fewest fallacies is therefore a coarse one. The finer solution, with 48 clusters, is in the region where jingles and jangles trade off.
+Two solutions are shown: 21 clusters, a broad map between the Big Five domains and the facets, and 48 clusters, a fine map where jingles and jangles trade off. Where the minimum of the curve falls depends on the items, their wording and the number of item clusters of phase A; the minimum of the total is a guide, so choose the solution whose resolution fits the purpose.
 
 ```{r}
 #| label: solutions-extract
-k_best <- sc$fallacies %>% filter(k < k_items) %>% slice_min(fallacy_sum, n = 1) %>% pull(k)
+k_mid  <- 21
 k_fine <- 48
 
-best <- scale_cluster_solution(sc, k = k_best, by = "author_scale")
+mid  <- scale_cluster_solution(sc, k = k_mid,  by = "author_scale")
 fine <- scale_cluster_solution(sc, k = k_fine, by = "author_scale")
 
-bind_rows(best$fallacies, fine$fallacies, sc$fallacies %>% filter(k == k_items))
+bind_rows(mid$fallacies, fine$fallacies, sc$fallacies %>% filter(k == k_items))
 ```
 
 Each solution has the same outputs:
 
 -   `clusters`: label, definition, size and the item clusters it contains;
 -   `items`: every item with its item cluster and final cluster;
+-   `fallacies`: the row of `sc$fallacies` for this `k`;
 -   `plot_circle`: the item clusters of phase A around the circle, each linked to its final cluster (as in Wulff & Mata, 2025, Fig. 4C). Node and label size grow with the number of item clusters merged; item clusters left on their own are grey;
 -   `plot_iclust`: ICLUST-style diagram of the merges below the solution (as in `psych::ICLUST`). Item clusters are boxes; merged clusters are ellipses with their label, semantic $\alpha$ ($k\bar{c}/(1+(k-1)\bar{c})$, with $\bar{c}$ the mean item-item cosine), $\beta$ (split-half between the two merged parts; a low $\beta$ flags a merge of heterogeneous content) and number of items. Arrows carry the cosine between each part and the merged cluster. All merges are in `sc$tree_nodes`;
 -   `plot_heatmap`: contingency of the authors' scales and the clusters (number of items). Rows are ordered by their main cluster; a row spread over several columns is an author scale that the map splits;
@@ -216,50 +294,49 @@ Each solution has the same outputs:
 #| label: scale-tree
 #| eval: false
 # interactive (plotly): run it in your own session
-plot_scale_tree(sc, mark_k = c(k_best, k_fine))
+plot_scale_tree(sc, mark_k = c(k_mid, k_fine))
 ```
 
-#### The solution with the fewest fallacies
+#### The solution with 21 clusters
 
 ```{r}
-#| label: best-clusters
-best$clusters %>% select(cluster, label, n_scales, n_items, definition)
+#| label: mid-clusters
+mid$clusters %>% select(cluster, label, n_scales, n_items, definition) %>% knitr::kable()
 ```
 
 ```{r}
-#| label: circle
+#| label: circle-21
 #| fig-width: 12
 #| fig-height: 12
-best$plot_circle
+mid$plot_circle
 ```
 
 ```{r}
-#| label: iclust
+#| label: iclust-21
 #| fig-width: 12
 #| fig-height: 17
-best$plot_iclust
+mid$plot_iclust
 ```
 
 ```{r}
-#| label: heatmap
-#| fig-width: 9
+#| label: heatmap-21
+#| fig-width: 10
 #| fig-height: 15
-best$plot_heatmap
+mid$plot_heatmap
 ```
 
 ```{r}
-#| label: alluvial
+#| label: alluvial-21
 #| fig-width: 11
 #| fig-height: 9
-best$plot_alluvial
+mid$plot_alluvial
 ```
 
 #### The solution with 48 clusters
 
 ```{r}
 #| label: fine-clusters
-fine$clusters %>% select(cluster, label, n_scales, n_items, scales)
-fine$clusters %>% filter(n_scales > 1) %>% select(label, definition)
+fine$clusters %>% select(cluster, label, n_scales, n_items, definition) %>% knitr::kable()
 ```
 
 ```{r}
@@ -271,8 +348,8 @@ fine$plot_circle
 
 ```{r}
 #| label: iclust-48
-#| fig-width: 9
-#| fig-height: 11
+#| fig-width: 10
+#| fig-height: 13
 fine$plot_iclust
 ```
 
@@ -290,7 +367,7 @@ fine$plot_heatmap
 fine$plot_alluvial
 ```
 
-A coarse solution with five clusters, compared with the Big Five domains of the items:
+A coarse solution: with five clusters the map recovers the Big Five domains.
 
 ```{r}
 #| label: five
@@ -303,35 +380,43 @@ five$plot_heatmap
 
 ## Save results
 
+All objects to an `.RData` file (reload them with `load()`, without calling the APIs), tables to Excel and figures to PNG:
+
 ```{r}
 #| label: save
 #| eval: false
 out_dir <- "results"
 dir.create(out_dir, showWarnings = FALSE)
+save(items, item_emb, item_cos, item_sol, scales, sc, mid, fine, five,
+     file = file.path(out_dir, "b5_item_scale_clusters.RData"))
+
 writexl::write_xlsx(
   list(fallacies_by_k = sc$fallacies,
        clusters_by_k  = sc$clusters,
        solutions_by_k = sc$solutions,
        item_clusters  = scales,
-       best_clusters  = best$clusters,
-       best_items     = best$items,
-       fine_clusters  = fine$clusters,
-       fine_items     = fine$items,
+       clusters_21    = mid$clusters,
+       items_21       = mid$items,
+       clusters_48    = fine$clusters,
+       items_48       = fine$items,
        tree_nodes     = sc$tree_nodes),
   file.path(out_dir, "b5_item_scale_clusters.xlsx")
 )
 ggsave(file.path(out_dir, "fallacies_by_k.png"), plot_fallacies_by_k(sc),
        width = 9, height = 5, bg = "white")
-htmlwidgets::saveWidget(plot_scale_tree(sc, mark_k = c(k_best, k_fine)),
+htmlwidgets::saveWidget(plot_scale_tree(sc, mark_k = c(k_mid, k_fine)),
                         file.path(out_dir, "scale_tree.html"))
-ggsave(file.path(out_dir, "circle.png"), best$plot_circle, width = 12, height = 12, bg = "white")
-ggsave(file.path(out_dir, "circle_48.png"), fine$plot_circle, width = 12, height = 12, bg = "white")
-ggsave(file.path(out_dir, "iclust.png"), best$plot_iclust, width = 12, height = 17, bg = "white")
-ggsave(file.path(out_dir, "iclust_48.png"), fine$plot_iclust, width = 9, height = 11, bg = "white")
-ggsave(file.path(out_dir, "heatmap.png"), best$plot_heatmap, width = 9, height = 15, bg = "white")
-ggsave(file.path(out_dir, "alluvial.png"), best$plot_alluvial, width = 11, height = 9, bg = "white")
-ggsave(file.path(out_dir, "heatmap_48.png"), fine$plot_heatmap, width = 12, height = 15, bg = "white")
-ggsave(file.path(out_dir, "alluvial_48.png"), fine$plot_alluvial, width = 11, height = 9, bg = "white")
+for (s in list(list(sol = mid, k = k_mid, ih = 17, hw = 10),
+               list(sol = fine, k = k_fine, ih = 13, hw = 12))) {
+  ggsave(file.path(out_dir, paste0("circle_", s$k, ".png")), s$sol$plot_circle,
+         width = 12, height = 12, bg = "white")
+  ggsave(file.path(out_dir, paste0("iclust_", s$k, ".png")), s$sol$plot_iclust,
+         width = 12, height = s$ih, bg = "white")
+  ggsave(file.path(out_dir, paste0("heatmap_", s$k, ".png")), s$sol$plot_heatmap,
+         width = s$hw, height = 15, bg = "white")
+  ggsave(file.path(out_dir, paste0("alluvial_", s$k, ".png")), s$sol$plot_alluvial,
+         width = 11, height = 9, bg = "white")
+}
 ```
 
 ## References
